@@ -1,0 +1,69 @@
+{
+  "cases": 1504,
+  "counts": {
+    "admission": 84,
+    "circuit": 368,
+    "identity": 108,
+    "policy": 728,
+    "readiness": 216
+  },
+  "inputs": {
+    "BUILD.bazel": "c076eb5b7109d9fa211ec14c4a8d8711145f6dc1af9bbc820c0b59820060b314",
+    "oracle.py": "37ad6ab2fd6e5b4099dcc4fa6eb71fd1a2a0f1790c8505473a60e24be7cd210b",
+    "proofs/Lib.antt": "b510b8cf4edabe0bf22d3006b57470800382f56961590e5572493810c38efc7d",
+    "prove.py": "7f19fac83a156067b2ffd4360eac2f73d54786b57c1a59b8d318e3ebfa08a50c",
+    "src/main.rt": "a0e892f274647f36ba94416b1d655ab179c6d4885ec2bfc89c2720819fae306a"
+  },
+  "negative_controls": [
+    {
+      "clause": "peer_ok \u2261 0",
+      "function": "policy_eval",
+      "name": "policy_peer_reject_bypass",
+      "rejected": true
+    },
+    {
+      "clause": "op_kind \u2264 1",
+      "function": "policy_eval",
+      "name": "policy_control_lane_flag_drop",
+      "rejected": true
+    },
+    {
+      "clause": "tcc_state \u2261 2",
+      "function": "policy_eval",
+      "name": "policy_capture_expiring_bypass",
+      "rejected": true
+    },
+    {
+      "clause": "backoff_elapsed \u2261 0",
+      "function": "circuit_step",
+      "name": "circuit_open_tick_bypass",
+      "rejected": true
+    },
+    {
+      "clause": "op_kind \u2264 1",
+      "function": "admission_gate",
+      "name": "admission_control_blocked_by_cb",
+      "rejected": true
+    },
+    {
+      "clause": "2 \u2264 pid_count",
+      "function": "identity_fence",
+      "name": "identity_ambiguous_pid_allowed",
+      "rejected": true
+    },
+    {
+      "clause": "1 \u2264 ax_trust",
+      "function": "readiness_step",
+      "name": "readiness_capture_without_ax",
+      "rejected": true
+    }
+  ],
+  "oracle_passed": true,
+  "postconditions": 71,
+  "proof_escapes": 0,
+  "prover_available": true,
+  "rattle_sha": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+  "result": "PROVED",
+  "total_functions": 5,
+  "vectors_sha256": "ed690aa4149cdbb198a4326d687e82f164879ad5faefcb5b2d10624ce4c5a8c1"
+}
