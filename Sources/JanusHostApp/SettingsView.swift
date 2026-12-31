@@ -9,6 +9,7 @@ import SwiftUI
 struct SettingsView: View {
     let runtime: JanusHostRuntime?
     let startupError: String?
+    @ObservedObject var updaterController: JanusUpdaterController
 
     @State private var health: HealthReport?
     @State private var axGranted: Bool = AXHelpers.isAccessibilityTrusted()
@@ -39,6 +40,22 @@ struct SettingsView: View {
                 Button("Refresh Status") {
                     refresh()
                 }
+            }
+
+            Section("Updates") {
+                LabeledContent("Version", value: JanusVersion.current)
+                Toggle(
+                    "Automatically check for updates",
+                    isOn: Binding(
+                        get: { updaterController.automaticallyChecksForUpdates },
+                        set: { updaterController.automaticallyChecksForUpdates = $0 }
+                    )
+                )
+                .disabled(!updaterController.isUpdaterActive)
+                Button("Check for Updates…") {
+                    updaterController.checkForUpdates()
+                }
+                .disabled(!updaterController.canCheckForUpdates)
             }
 
             Section("System Permissions") {

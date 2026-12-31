@@ -7,6 +7,12 @@ Standalone Swift 6 macOS multi-agent TCC permission broker communicating over `A
 - `janus-mcp` — strict JSON-RPC 2.0 MCP stdio adapter, linking zero UI/TCC frameworks.
 - `janus-launcher` — separate Class-2 `posix_spawn` allowlist wrapper (`--launchd-mode`), linking zero UI/TCC frameworks.
 
+## Install
+
+```bash
+brew install --cask xiaolai/tap/janus
+```
+
 ## Build & Verify
 
 ```bash

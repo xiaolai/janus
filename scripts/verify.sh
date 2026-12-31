@@ -14,7 +14,8 @@ if [[ -n "${JANUS_BUILD_PATH:-}" ]]; then
   BUILD_ARGS=(--build-path "${JANUS_BUILD_PATH}")
 fi
 
-echo "==> [1/6] Checking VERSION consistency"
+echo "==> [1/6] Checking VERSION consistency and Info.plist lint"
+plutil -lint Packaging/Info.plist >/dev/null
 python3 - "${REPO_ROOT}" <<'PY'
 import pathlib
 import plistlib
@@ -68,7 +69,7 @@ swift build -c release ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}
 
 echo "==> [5/6] Checking privilege-boundary linkages (otool -L)"
 BIN_DIR="$(swift build -c release ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} --show-bin-path)"
-FORBIDDEN_FW_RE='/(AppKit|ApplicationServices|ScreenCaptureKit)\.framework/'
+FORBIDDEN_FW_RE='/(Sparkle|AppKit|ApplicationServices|ScreenCaptureKit)\.framework/'
 for bin_name in janus janus-mcp janus-launcher; do
   bin_path="${BIN_DIR}/${bin_name}"
   if [[ ! -x "${bin_path}" ]]; then

@@ -2,6 +2,20 @@
 
 All notable changes to **Janus** are documented in this file.
 
+## [0.2.1] - 2026-12-31
+
+Sparkle `2.11.0` auto-update, notarized DMG & signed appcast release pipeline, and Homebrew Cask packaging.
+
+### Added
+- **Sparkle `2.11.0` auto-update (`Package.swift`, `JanusHostApp`):** Added checksum-pinned `Sparkle` binary target linked exclusively by `JanusHostApp` with `@executable_path/../Frameworks` rpath, pure SwiftUI `JanusUpdaterController` (starting only inside `.app` bundles with `SUFeedURL`, after CLI early exits), `"Check for Updates…"` menu command, `"Updates"` section in `SettingsView`, and strict signed-feed keys in `Packaging/Info.plist` (`SURequireSignedFeed`, `SUVerifyUpdateBeforeExtraction`, `SUAllowsPackageUpdates=false`, `SUEnableSystemProfiling=false`).
+- **Release tooling (`Packaging/scripts/sparkle-tools.sh`, `Packaging/scripts/sign-appcast.py`):** Cached SHA-256-verified Sparkle `2.11.0` distribution helper and fail-closed EdDSA archive/appcast signer and verifier (`janus-updates`).
+- **Homebrew Cask packaging:** Embedded `Sparkle.framework` + license notice and staged `Contents/Helpers/{janus,janus-mcp,janus-launcher}` inside `JanusHost.app` for atomic Sparkle/Cask updates.
+
+### Changed & Hardened
+- **`Packaging/scripts/build-app.sh`:** Added optional `--notarize <profile>` and `--dmg <output.dmg>` flags, inside-out Sparkle/helper/app signing, `otool -L` verification forbidding `Sparkle` in `janus`, `janus-mcp`, and `janus-launcher` (both `dist/` and `Contents/Helpers/`), and asserting `JanusHostApp` links `@rpath/Sparkle.framework/Versions/B/Sparkle`.
+- **`scripts/verify.sh`:** Added `plutil -lint Packaging/Info.plist` and added `Sparkle` to the forbidden framework check for non-host binaries.
+- **Version bump:** Updated `VERSION`, `JanusVersion.current`, and `Packaging/Info.plist` to `0.2.1` (build `3`).
+
 ## [0.2.0] - 2026-12-31
 
 Phase C expansion and packaging hardening release of **Janus**.

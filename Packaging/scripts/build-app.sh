@@ -5,6 +5,43 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 cd "${REPO_ROOT}"
 
+NOTARIZE_PROFILE=""
+DMG_OUTPUT=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --notarize)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "error: --notarize requires a keychain profile name" >&2
+        exit 1
+      fi
+      NOTARIZE_PROFILE="$2"
+      shift 2
+      ;;
+    --dmg)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "error: --dmg requires an output path" >&2
+        exit 1
+      fi
+      DMG_OUTPUT="$2"
+      shift 2
+      ;;
+    *)
+      echo "error: unknown argument: $1" >&2
+      echo "usage: $0 [--notarize <profile>] [--dmg <output.dmg>]" >&2
+      exit 1
+      ;;
+  esac
+done
+
+WORK_TMP=""
+cleanup() {
+  if [[ -n "${WORK_TMP}" && -d "${WORK_TMP}" ]]; then
+    rm -rf "${WORK_TMP}"
+  fi
+}
+trap cleanup EXIT
+
 DIST_DIR="${REPO_ROOT}/dist"
 VERSION_FILE="${REPO_ROOT}/VERSION"
 ENTITLEMENTS="${REPO_ROOT}/Packaging/JanusHost.entitlements"
@@ -21,18 +58,23 @@ if [[ -z "${JANUS_VERSION}" ]]; then
   exit 1
 fi
 
-if [[ ! -f "${HOST_PLIST}" ]]; then
-  echo "error: missing ${HOST_PLIST}" >&2
-  exit 1
-fi
-if [[ ! -f "${ENTITLEMENTS}" ]]; then
-  echo "error: missing ${ENTITLEMENTS}" >&2
-  exit 1
-fi
-if [[ ! -f "${HOST_LAUNCHAGENT_PLIST}" ]]; then
-  echo "error: missing ${HOST_LAUNCHAGENT_PLIST}" >&2
-  exit 1
-fi
+for required in "${HOST_PLIST}" "${ENTITLEMENTS}" "${HOST_LAUNCHAGENT_PLIST}"; do
+  if [[ ! -f "${required}" ]]; then
+    echo "error: missing ${required}" >&2
+    exit 1
+  fi
+done
+
+BUILD_VERSION="$(python3 - "${HOST_PLIST}" <<'PY'
+import pathlib
+import plistlib
+import sys
+
+with pathlib.Path(sys.argv[1]).open("rb") as fh:
+    data = plistlib.load(fh)
+print(data.get("CFBundleVersion", "1"))
+PY
+)"
 
 SIGN_IDENTITY="${JANUS_SIGN_IDENTITY:-}"
 SIGN_MODE="explicit"
@@ -52,7 +94,14 @@ if [[ -z "${SIGN_IDENTITY}" ]]; then
   fi
 fi
 
+if [[ -n "${NOTARIZE_PROFILE}" && "${SIGN_IDENTITY}" == "-" ]]; then
+  echo "error: --notarize requires a Developer ID signing identity (cannot notarize ad-hoc build)" >&2
+  exit 1
+fi
+
 echo "Signing mode: ${SIGN_MODE}"
+
+SPARKLE_DIST="$("${SCRIPT_DIR}/sparkle-tools.sh")"
 
 PRODUCTS=(JanusHostApp janus janus-mcp janus-launcher JanusTestTargetApp)
 for product in "${PRODUCTS[@]}"; do
@@ -73,7 +122,16 @@ mkdir -p "${DIST_DIR}"
 
 # Assemble JanusHost.app
 HOST_APP="${DIST_DIR}/JanusHost.app"
-mkdir -p "${HOST_APP}/Contents/MacOS" "${HOST_APP}/Contents/Library/LaunchAgents"
+HELPERS_DIR="${HOST_APP}/Contents/Helpers"
+FRAMEWORKS_DIR="${HOST_APP}/Contents/Frameworks"
+NOTICES_DIR="${HOST_APP}/Contents/Resources/ThirdPartyNotices"
+mkdir -p \
+  "${HOST_APP}/Contents/MacOS" \
+  "${HOST_APP}/Contents/Library/LaunchAgents" \
+  "${HELPERS_DIR}" \
+  "${FRAMEWORKS_DIR}" \
+  "${NOTICES_DIR}"
+
 cp -f "${BIN_DIR}/JanusHostApp" "${HOST_APP}/Contents/MacOS/JanusHostApp"
 chmod 755 "${HOST_APP}/Contents/MacOS/JanusHostApp"
 cp -f "${HOST_PLIST}" "${HOST_APP}/Contents/Info.plist"
@@ -91,6 +149,11 @@ with plist_path.open("wb") as fh:
     plistlib.dump(data, fh, sort_keys=True)
 PY
 printf 'APPL????' > "${HOST_APP}/Contents/PkgInfo"
+
+# Embed Sparkle.framework and license notice
+SPARKLE_FW="${FRAMEWORKS_DIR}/Sparkle.framework"
+ditto "${SPARKLE_DIST}/Sparkle.framework" "${SPARKLE_FW}"
+cp -f "${SPARKLE_DIST}/LICENSE" "${NOTICES_DIR}/Sparkle-LICENSE.txt"
 
 EMBEDDED_AGENT_PLIST="${HOST_APP}/Contents/Library/LaunchAgents/com.lixiaolai.janus.host.plist"
 python3 - "${HOST_LAUNCHAGENT_PLIST}" "${EMBEDDED_AGENT_PLIST}" <<'PY'
@@ -116,11 +179,12 @@ with dst.open("wb") as fh:
 PY
 plutil -lint "${EMBEDDED_AGENT_PLIST}" >/dev/null
 
-# Copy thin CLI, MCP & standalone launcher adapters
-cp -f "${BIN_DIR}/janus" "${DIST_DIR}/janus"
-cp -f "${BIN_DIR}/janus-mcp" "${DIST_DIR}/janus-mcp"
-cp -f "${BIN_DIR}/janus-launcher" "${DIST_DIR}/janus-launcher"
-chmod 755 "${DIST_DIR}/janus" "${DIST_DIR}/janus-mcp" "${DIST_DIR}/janus-launcher"
+# Stage thin CLI, MCP & standalone launcher adapters inside Contents/Helpers and dist/
+for helper in janus janus-mcp janus-launcher; do
+  cp -f "${BIN_DIR}/${helper}" "${HELPERS_DIR}/${helper}"
+  cp -f "${BIN_DIR}/${helper}" "${DIST_DIR}/${helper}"
+  chmod 755 "${HELPERS_DIR}/${helper}" "${DIST_DIR}/${helper}"
+done
 
 # Assemble JanusTestTargetApp.app
 TEST_APP="${DIST_DIR}/JanusTestTargetApp.app"
@@ -147,7 +211,7 @@ cat > "${TEST_APP}/Contents/Info.plist" <<PLIST
 	<key>CFBundleShortVersionString</key>
 	<string>${JANUS_VERSION}</string>
 	<key>CFBundleVersion</key>
-	<string>2</string>
+	<string>${BUILD_VERSION}</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>NSHighResolutionCapable</key>
@@ -157,41 +221,110 @@ cat > "${TEST_APP}/Contents/Info.plist" <<PLIST
 PLIST
 printf 'APPL????' > "${TEST_APP}/Contents/PkgInfo"
 
-COMMON_SIGN_ARGS=(--force --options runtime)
+SIGN_ARGS=(--force)
 if [[ "${SIGN_IDENTITY}" != "-" ]]; then
-  COMMON_SIGN_ARGS+=(--timestamp)
+  SIGN_ARGS+=(--options runtime --timestamp)
 fi
 
+echo "Signing Sparkle.framework inside-out"
+SPARKLE_VER_DIR="${SPARKLE_FW}/Versions/Current"
+codesign "${SIGN_ARGS[@]}" --preserve-metadata=entitlements --sign "${SIGN_IDENTITY}" "${SPARKLE_VER_DIR}/XPCServices/Downloader.xpc" >/dev/null
+codesign "${SIGN_ARGS[@]}" --sign "${SIGN_IDENTITY}" "${SPARKLE_VER_DIR}/XPCServices/Installer.xpc" >/dev/null
+codesign "${SIGN_ARGS[@]}" --sign "${SIGN_IDENTITY}" "${SPARKLE_VER_DIR}/Autoupdate" >/dev/null
+codesign "${SIGN_ARGS[@]}" --sign "${SIGN_IDENTITY}" "${SPARKLE_VER_DIR}/Updater.app" >/dev/null
+codesign "${SIGN_ARGS[@]}" --sign "${SIGN_IDENTITY}" "${SPARKLE_FW}" >/dev/null
+codesign --verify --deep --strict --all-architectures "${SPARKLE_FW}"
+
+echo "Signing JanusHost.app/Contents/Helpers/*"
+codesign "${SIGN_ARGS[@]}" --identifier "com.lixiaolai.janus.cli" --sign "${SIGN_IDENTITY}" "${HELPERS_DIR}/janus" >/dev/null
+codesign "${SIGN_ARGS[@]}" --identifier "com.lixiaolai.janus.mcp" --sign "${SIGN_IDENTITY}" "${HELPERS_DIR}/janus-mcp" >/dev/null
+codesign "${SIGN_ARGS[@]}" --identifier "com.lixiaolai.janus.launcher" --sign "${SIGN_IDENTITY}" "${HELPERS_DIR}/janus-launcher" >/dev/null
+
+echo "Signing dist/{janus,janus-mcp,janus-launcher}"
+codesign "${SIGN_ARGS[@]}" --identifier "com.lixiaolai.janus.cli" --sign "${SIGN_IDENTITY}" "${DIST_DIR}/janus" >/dev/null
+codesign "${SIGN_ARGS[@]}" --identifier "com.lixiaolai.janus.mcp" --sign "${SIGN_IDENTITY}" "${DIST_DIR}/janus-mcp" >/dev/null
+codesign "${SIGN_ARGS[@]}" --identifier "com.lixiaolai.janus.launcher" --sign "${SIGN_IDENTITY}" "${DIST_DIR}/janus-launcher" >/dev/null
+
 echo "Signing dist/JanusHost.app"
-codesign "${COMMON_SIGN_ARGS[@]}" --entitlements "${ENTITLEMENTS}" --sign "${SIGN_IDENTITY}" "${HOST_APP}" >/dev/null
-
-echo "Signing dist/janus"
-codesign "${COMMON_SIGN_ARGS[@]}" --identifier "com.lixiaolai.janus.cli" --sign "${SIGN_IDENTITY}" "${DIST_DIR}/janus" >/dev/null
-
-echo "Signing dist/janus-mcp"
-codesign "${COMMON_SIGN_ARGS[@]}" --identifier "com.lixiaolai.janus.mcp" --sign "${SIGN_IDENTITY}" "${DIST_DIR}/janus-mcp" >/dev/null
-
-echo "Signing dist/janus-launcher"
-codesign "${COMMON_SIGN_ARGS[@]}" --identifier "com.lixiaolai.janus.launcher" --sign "${SIGN_IDENTITY}" "${DIST_DIR}/janus-launcher" >/dev/null
+codesign "${SIGN_ARGS[@]}" --entitlements "${ENTITLEMENTS}" --sign "${SIGN_IDENTITY}" "${HOST_APP}" >/dev/null
+codesign --verify --deep --strict "${HOST_APP}"
 
 echo "Signing dist/JanusTestTargetApp.app"
-codesign "${COMMON_SIGN_ARGS[@]}" --sign "${SIGN_IDENTITY}" "${TEST_APP}" >/dev/null
-
-echo "Verifying signatures"
-codesign --verify --deep --strict "${HOST_APP}"
-codesign --verify --strict "${DIST_DIR}/janus"
-codesign --verify --strict "${DIST_DIR}/janus-mcp"
-codesign --verify --strict "${DIST_DIR}/janus-launcher"
+codesign "${SIGN_ARGS[@]}" --sign "${SIGN_IDENTITY}" "${TEST_APP}" >/dev/null
 codesign --verify --deep --strict "${TEST_APP}"
 
+echo "Verifying helper and CLI signatures"
+for bin in \
+  "${HELPERS_DIR}/janus" \
+  "${HELPERS_DIR}/janus-mcp" \
+  "${HELPERS_DIR}/janus-launcher" \
+  "${DIST_DIR}/janus" \
+  "${DIST_DIR}/janus-mcp" \
+  "${DIST_DIR}/janus-launcher"; do
+  codesign --verify --strict "${bin}"
+done
+
 echo "Checking privilege-boundary linkages via otool -L"
-FORBIDDEN_RE='/(AppKit|ApplicationServices|ScreenCaptureKit)\.framework/'
-for bin in "${DIST_DIR}/janus" "${DIST_DIR}/janus-mcp" "${DIST_DIR}/janus-launcher"; do
+FORBIDDEN_RE='/(Sparkle|AppKit|ApplicationServices|ScreenCaptureKit)\.framework/'
+for bin in \
+  "${DIST_DIR}/janus" \
+  "${DIST_DIR}/janus-mcp" \
+  "${DIST_DIR}/janus-launcher" \
+  "${HELPERS_DIR}/janus" \
+  "${HELPERS_DIR}/janus-mcp" \
+  "${HELPERS_DIR}/janus-launcher"; do
   if otool -L "${bin}" | grep -E "${FORBIDDEN_RE}" >/dev/null; then
-    echo "error: forbidden UI/TCC framework linked by ${bin}:" >&2
+    echo "error: forbidden UI/TCC/updater framework linked by ${bin}:" >&2
     otool -L "${bin}" | grep -E "${FORBIDDEN_RE}" >&2
     exit 1
   fi
 done
+
+if ! otool -L "${HOST_APP}/Contents/MacOS/JanusHostApp" | grep -F '@rpath/Sparkle.framework/Versions/B/Sparkle' >/dev/null; then
+  echo "error: JanusHostApp does not link @rpath/Sparkle.framework/Versions/B/Sparkle" >&2
+  otool -L "${HOST_APP}/Contents/MacOS/JanusHostApp" >&2
+  exit 1
+fi
+
+if [[ -n "${NOTARIZE_PROFILE}" ]]; then
+  WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/janus-release.XXXXXX")"
+  APP_ZIP="${WORK_TMP}/JanusHost.app.zip"
+  echo "Notarizing dist/JanusHost.app with keychain profile: ${NOTARIZE_PROFILE}"
+  ditto -c -k --keepParent "${HOST_APP}" "${APP_ZIP}"
+  xcrun notarytool submit "${APP_ZIP}" --keychain-profile "${NOTARIZE_PROFILE}" --no-s3-acceleration --wait
+  xcrun stapler staple "${HOST_APP}"
+  xcrun stapler validate "${HOST_APP}"
+  codesign --verify --deep --strict "${HOST_APP}"
+fi
+
+if [[ -n "${DMG_OUTPUT}" ]]; then
+  if [[ -z "${WORK_TMP}" ]]; then
+    WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/janus-release.XXXXXX")"
+  fi
+  DMG_STAGE="${WORK_TMP}/dmg-stage"
+  mkdir -p "${DMG_STAGE}" "$(dirname "${DMG_OUTPUT}")"
+  ditto "${HOST_APP}" "${DMG_STAGE}/JanusHost.app"
+  ln -s /Applications "${DMG_STAGE}/Applications"
+
+  echo "Creating DMG: ${DMG_OUTPUT}"
+  hdiutil create \
+    -volname "Janus ${JANUS_VERSION}" \
+    -srcfolder "${DMG_STAGE}" \
+    -ov \
+    -format UDZO \
+    "${DMG_OUTPUT}" >/dev/null
+
+  if [[ "${SIGN_IDENTITY}" != "-" ]]; then
+    echo "Signing DMG: ${DMG_OUTPUT}"
+    codesign --force --timestamp --sign "${SIGN_IDENTITY}" "${DMG_OUTPUT}" >/dev/null
+  fi
+
+  if [[ -n "${NOTARIZE_PROFILE}" ]]; then
+    echo "Notarizing DMG: ${DMG_OUTPUT}"
+    xcrun notarytool submit "${DMG_OUTPUT}" --keychain-profile "${NOTARIZE_PROFILE}" --no-s3-acceleration --wait
+    xcrun stapler staple "${DMG_OUTPUT}"
+    xcrun stapler validate "${DMG_OUTPUT}"
+  fi
+fi
 
 echo "Build and verification succeeded: ${DIST_DIR} (mode=${SIGN_MODE})"
