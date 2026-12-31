@@ -72,12 +72,13 @@ HOST_LOG="${TMP_ROOT}/host.stderr.log"
 
 cat > "${ALLOWLIST_PATH}" <<'JSON'
 {
-  "version": "1",
+  "version": 1,
+  "policyVersion": "v1",
   "targets": [
     {
       "id": "test_window",
       "bundleIdentifier": "com.lixiaolai.janus.test-target",
-      "operations": ["test_window.title"]
+      "allowedOperations": ["test_window.title", "ax.tree", "capture"]
     }
   ]
 }
@@ -277,7 +278,7 @@ try:
     )
 
     health_call = rpc(4, "tools/call", {"name": health_tool, "arguments": {}})
-    title_call = rpc(5, "tools/call", {"name": title_tool, "arguments": {}})
+    title_call = rpc(5, "tools/call", {"name": title_tool, "arguments": {"target": "test_window"}})
     mcp_ms = max(1, int((time.monotonic_ns() - t0) / 1_000_000))
     latencies.append(mcp_ms)
 
@@ -366,7 +367,7 @@ else:
         failures.append(f"04_peer_reject failed: {peer_note}")
 
 # 5. Ungranted test_window.title returns <5s with structured error
-rc, out, err, data, ms = run_cli(["call", "test_window.title", "--socket", sock_path], timeout=6.0)
+rc, out, err, data, ms = run_cli(["call", "test_window.title", "--target", "test_window", "--socket", sock_path], timeout=6.0)
 allowed_codes = {"PERMISSION_REQUIRED", "SESSION_LOCKED", "GUI_ABSENT", "TARGET_UNAVAILABLE"}
 err_code = ((data or {}).get("error") or {}).get("code") if isinstance(data, dict) else None
 ok_5 = ms < 5000 and isinstance(data, dict) and data.get("ok") is False and err_code in allowed_codes
@@ -382,7 +383,7 @@ if not ok_5:
 # 6. Audit canary redaction check
 canary = "JANUS_CANARY_" + secrets.token_hex(12)
 _, _, _, _, _ = run_cli(
-    ["call", "test_window.title", "--socket", sock_path, "--param", f"canary={canary}"],
+    ["call", "test_window.title", "--target", canary, "--socket", sock_path],
     extra_env={"JANUS_SECRET_CANARY": canary},
     timeout=6.0,
 )

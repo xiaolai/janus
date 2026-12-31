@@ -11,7 +11,7 @@ if [[ -n "${JANUS_BUILD_PATH:-}" ]]; then
 fi
 
 echo "==> [1/5] Running swift test"
-swift test "${BUILD_ARGS[@]}"
+swift test ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}
 
 if [[ "${JANUS_SKIP_MUTANTS:-0}" != "1" ]]; then
   echo "==> [2/5] Running live source mutant check"
@@ -25,10 +25,10 @@ else
 fi
 
 echo "==> [3/5] Building release binaries"
-swift build -c release "${BUILD_ARGS[@]}"
+swift build -c release ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}
 
 echo "==> [4/5] Checking privilege-boundary linkages (otool -L)"
-BIN_DIR="$(swift build -c release "${BUILD_ARGS[@]}" --show-bin-path)"
+BIN_DIR="$(swift build -c release ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} --show-bin-path)"
 FORBIDDEN_FW_RE='/(AppKit|ApplicationServices|ScreenCaptureKit)\.framework/'
 for bin_name in janus janus-mcp; do
   bin_path="${BIN_DIR}/${bin_name}"
