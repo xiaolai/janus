@@ -102,9 +102,7 @@ public final class KeychainTOTPStore: TOTPSeedStoring, @unchecked Sendable {
             throw KeychainTOTPError.invalidSeedLength(seed.count)
         }
 
-        // Replace any existing item atomically-enough by deleting prior entry first.
-        try deleteSeed()
-
+        // Build access control / ACL before touching Keychain so failures never disturb an existing seed.
         var attrs = baseQuery()
         attrs[kSecValueData as String] = seed
         attrs[kSecAttrLabel as String] = "Janus Host Step-Up TOTP"
@@ -132,9 +130,21 @@ public final class KeychainTOTPStore: TOTPSeedStoring, @unchecked Sendable {
             attrs[kSecAttrAccess as String] = secAccess
         }
 
-        let status = SecItemAdd(attrs as CFDictionary, nil)
-        guard status == errSecSuccess else {
-            throw KeychainTOTPError.osStatus(status)
+        let updateAttrs: [String: Any] = [
+            kSecValueData as String: seed,
+            kSecAttrLabel as String: "Janus Host Step-Up TOTP",
+        ]
+        let updateStatus = SecItemUpdate(baseQuery() as CFDictionary, updateAttrs as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return
+        }
+        guard updateStatus == errSecItemNotFound else {
+            throw KeychainTOTPError.osStatus(updateStatus)
+        }
+
+        let addStatus = SecItemAdd(attrs as CFDictionary, nil)
+        guard addStatus == errSecSuccess else {
+            throw KeychainTOTPError.osStatus(addStatus)
         }
     }
 

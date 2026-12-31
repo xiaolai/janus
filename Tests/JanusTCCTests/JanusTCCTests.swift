@@ -216,6 +216,92 @@ final class JanusTCCTests: XCTestCase {
         }
     }
 
+    func testTCCResetCommandBuilderRejectsExpiredDeadlineWithoutLaunching() {
+        XCTAssertThrowsError(
+            try TCCResetCommandBuilder.executeTCCUtil(
+                argv: ["reset", "Accessibility", "com.example.App"],
+                deadline: DispatchTime(uptimeNanoseconds: 0)
+            )
+        ) { err in
+            guard let capErr = err as? CapabilityError else {
+                return XCTFail("Expected CapabilityError, got \(err)")
+            }
+            XCTAssertEqual(capErr.error.code, .deadlineExceeded)
+            XCTAssertEqual(capErr.error.detailCode, "tccutil_timeout")
+        }
+    }
+
+    func testTCCServiceAllowlistAppBundlesSettingsPaneURL() {
+        let expected = "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles"
+        XCTAssertEqual(TCCServiceAllowlist.lookup("kTCCServiceSystemPolicyAppBundles")?.settingsPaneURL, expected)
+        XCTAssertEqual(TCCServiceAllowlist.settingsPaneURL(for: "kTCCServiceSystemPolicyAppBundles"), expected)
+    }
+
+    func testTCCDatabaseReaderSkipsDatabaseOnMidScanStepError() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dbPath = dir.appendingPathComponent("corrupt-midscan.db").path
+        let bigBlob = Data(repeating: 0x41, count: 200)
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dbPath, &db), SQLITE_OK)
+        if let handle = db {
+            XCTAssertEqual(sqlite3_exec(handle, "PRAGMA page_size = 512;", nil, nil, nil), SQLITE_OK)
+            let schema = """
+            CREATE TABLE access (
+                service TEXT NOT NULL,
+                client TEXT NOT NULL,
+                client_type INTEGER NOT NULL,
+                auth_value INTEGER NOT NULL,
+                auth_reason INTEGER,
+                csreq BLOB,
+                last_modified INTEGER
+            );
+            """
+            XCTAssertEqual(sqlite3_exec(handle, schema, nil, nil, nil), SQLITE_OK)
+            let insertSQL = "INSERT INTO access (service, client, client_type, auth_value, auth_reason, csreq, last_modified) VALUES (?, ?, ?, ?, ?, ?, ?);"
+            var stmt: OpaquePointer?
+            XCTAssertEqual(sqlite3_prepare_v2(handle, insertSQL, -1, &stmt, nil), SQLITE_OK)
+            if let statement = stmt {
+                let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+                for idx in 0..<40 {
+                    sqlite3_reset(statement)
+                    sqlite3_clear_bindings(statement)
+                    sqlite3_bind_text(statement, 1, "kTCCServiceAccessibility", -1, transient)
+                    sqlite3_bind_text(statement, 2, "com.example.App\(idx)", -1, transient)
+                    sqlite3_bind_int(statement, 3, 0)
+                    sqlite3_bind_int(statement, 4, 2)
+                    sqlite3_bind_int(statement, 5, 2)
+                    bigBlob.withUnsafeBytes { raw in
+                        _ = sqlite3_bind_blob(statement, 6, raw.baseAddress, Int32(raw.count), transient)
+                    }
+                    sqlite3_bind_int64(statement, 7, Int64(1_700_000_000 + idx))
+                    XCTAssertEqual(sqlite3_step(statement), SQLITE_DONE)
+                }
+                sqlite3_finalize(statement)
+            }
+            sqlite3_close(handle)
+        }
+
+        // Corrupt the final database page while keeping page 1 (schema) intact.
+        var fileData = try Data(contentsOf: URL(fileURLWithPath: dbPath))
+        XCTAssertGreaterThanOrEqual(fileData.count, 512 * 3)
+        let corruptRange = (fileData.count - 512)..<fileData.count
+        fileData.replaceSubrange(corruptRange, with: Data(repeating: 0xFF, count: 512))
+        try fileData.write(to: URL(fileURLWithPath: dbPath))
+
+        let reader = TCCDatabaseReader(
+            sources: [TCCDatabaseSource(scope: "user", path: dbPath)],
+            bundleLocator: { _ in nil },
+            pathExists: { _ in false }
+        )
+        let result = reader.inspect(fdaGranted: true, orphansOnly: false)
+        XCTAssertTrue(result.databasesRead.isEmpty)
+        XCTAssertEqual(result.totalEntries, 0)
+        XCTAssertTrue(result.entries.isEmpty)
+        XCTAssertTrue(result.skippedDatabases.contains { $0.hasPrefix("user:query_error_") }, "Unexpected skippedDatabases: \(result.skippedDatabases)")
+    }
+
     // MARK: - Helpers
 
     private struct FixtureRow {

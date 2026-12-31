@@ -263,11 +263,34 @@ public final class TOTPVerifier: @unchecked Sendable {
 
     /// Clears replay counter, failure counter, and lockout state (used on enrollment/unenrollment).
     public func reset() {
+        reset(lastAcceptedStep: nil)
+    }
+
+    /// Clears failure counter and lockout state, optionally seeding the replay floor
+    /// (for example, to the time step returned by `verifyEnrollmentCode`).
+    public func reset(lastAcceptedStep: UInt64?) {
         lock.withLock {
-            lastAcceptedStep = nil
+            if let step = lastAcceptedStep {
+                self.lastAcceptedStep = step <= UInt64(Int64.max) ? Int64(step) : Int64.max
+            } else {
+                self.lastAcceptedStep = nil
+            }
             consecutiveFailures = 0
             lockedOutUntil = nil
         }
+    }
+
+    /// Statelessly verifies an enrollment confirmation code against `secret` using constant-time
+    /// skew-window matching and returns the matched time step without mutating verifier state.
+    public func verifyEnrollmentCode(code candidate: String, secret: Data, now: Date? = nil) -> UInt64? {
+        guard !secret.isEmpty, TOTPEngine.isValidCodeFormat(candidate, digits: digits) else {
+            return nil
+        }
+        let current = now ?? clock()
+        guard let step = matchedTimeStep(code: candidate, secret: secret, at: current), step >= 0 else {
+            return nil
+        }
+        return UInt64(step)
     }
 
     public func verify(code candidate: String, secret: Data, now: Date? = nil) -> TOTPVerificationOutcome {
@@ -286,20 +309,7 @@ public final class TOTPVerifier: @unchecked Sendable {
                 return recordFailureLocked(at: current)
             }
 
-            let centerStep = TOTPEngine.timeStep(for: current, period: period)
-            let startStep = max(Int64(0), centerStep - Int64(skewSteps))
-            let endStep = centerStep + Int64(skewSteps)
-
-            // Constant-time evaluation over the full skew window (no early exit).
-            var matchedStep: Int64?
-            for step in startStep...endStep {
-                let expected = TOTPEngine.code(secret: secret, forCounter: UInt64(step), digits: digits)
-                if TOTPEngine.constantTimeEqual(candidate, expected) {
-                    matchedStep = step
-                }
-            }
-
-            guard let step = matchedStep else {
+            guard let step = matchedTimeStep(code: candidate, secret: secret, at: current) else {
                 return recordFailureLocked(at: current)
             }
 
@@ -313,6 +323,22 @@ public final class TOTPVerifier: @unchecked Sendable {
             lockedOutUntil = nil
             return .valid(matchedStep: step)
         }
+    }
+
+    private func matchedTimeStep(code candidate: String, secret: Data, at current: Date) -> Int64? {
+        let centerStep = TOTPEngine.timeStep(for: current, period: period)
+        let startStep = max(Int64(0), centerStep - Int64(skewSteps))
+        let endStep = centerStep + Int64(skewSteps)
+
+        // Constant-time evaluation over the full skew window (no early exit).
+        var matchedStep: Int64?
+        for step in startStep...endStep {
+            let expected = TOTPEngine.code(secret: secret, forCounter: UInt64(step), digits: digits)
+            if TOTPEngine.constantTimeEqual(candidate, expected) {
+                matchedStep = step
+            }
+        }
+        return matchedStep
     }
 
     private func refreshLockoutLocked(at current: Date) {

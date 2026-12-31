@@ -821,6 +821,7 @@ el_ok = (
 
 tcc_rc, tcc_data, _ = run_cli(["call", "tcc.inspect", "--socket", sock_path])
 tcc_code = None
+tcc_detail_code = None
 if tcc_rc == 0 and isinstance(tcc_data, dict) and tcc_data.get("ok") is True:
     tcc_payload = tcc_data.get("payload") or {}
     tcc_val = tcc_payload.get("value") or {}
@@ -829,29 +830,78 @@ if tcc_rc == 0 and isinstance(tcc_data, dict) and tcc_data.get("ok") is True:
 else:
     tcc_err = (tcc_data or {}).get("error") or {}
     tcc_code = tcc_err.get("code")
-    tcc_ok = (tcc_rc == 11 and tcc_code == "PERMISSION_REQUIRED")
+    tcc_detail_code = tcc_err.get("detailCode")
+    tcc_ok = (
+        tcc_rc == 11
+        and tcc_code == "PERMISSION_REQUIRED"
+        and tcc_detail_code == "fda_required"
+    )
+
+post_tcc_prompting_hits = None
+post_tcc_log_rc = None
+post_tcc_log_timed_out = False
+try:
+    post_log_proc = subprocess.run(
+        ["/usr/bin/log", "show", "--last", "2m", "--style", "compact", "--predicate", 'subsystem == "com.apple.TCC"'],
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+    )
+    post_tcc_log_rc = post_log_proc.returncode
+    if post_log_proc.returncode == 0:
+        post_tcc_prompting_hits = sum(
+            1
+            for line in post_log_proc.stdout.splitlines()
+            if "AUTHREQ_PROMPTING" in line
+            and ("com.lixiaolai.janus.host" in line or "JanusHostApp" in line)
+        )
+except subprocess.TimeoutExpired:
+    post_tcc_log_timed_out = True
+except Exception:
+    post_tcc_prompting_hits = None
+post_tcc_log_readable = post_tcc_log_rc == 0 and post_tcc_prompting_hits is not None
 
 reset_rc, reset_data, _ = run_cli(["call", "tcc.reset", "--socket", sock_path])
 reset_err = (reset_data or {}).get("error") or {}
 reset_code = reset_err.get("code")
+reset_detail_code = reset_err.get("detailCode")
 reset_ok = (
-    reset_rc in (10, 11)
+    reset_rc in (10, 11, 14)
     and isinstance(reset_data, dict)
     and reset_data.get("ok") is False
     and reset_code in ("PERMISSION_REQUIRED", "POLICY_DENIED", "TARGET_DEGRADED")
+    and reset_detail_code != "capability_not_registered"
+    and reset_detail_code in (
+        "totp_not_enrolled",
+        "step_up_required",
+        "totp_locked_out",
+        "totp_invalid",
+        "totp_replayed",
+        "totp_code_required",
+        "totp_seed_unavailable",
+        "lease_invalid_or_expired",
+    )
 )
 
-ok_11 = el_ok and tcc_ok and reset_ok
+ok_11 = el_ok and tcc_ok and reset_ok and post_tcc_log_readable and post_tcc_prompting_hits == 0
 checks["11_v040_elevation_and_tcc"] = {
     "passed": ok_11,
     "elevation_status_ok": el_ok,
     "tcc_inspect_ok": tcc_ok,
     "tcc_inspect_code": tcc_code,
+    "tcc_inspect_detail_code": tcc_detail_code,
     "tcc_reset_stepup_denied_ok": reset_ok,
     "tcc_reset_code": reset_code,
+    "tcc_reset_detail_code": reset_detail_code,
+    "post_tcc_inspect_authreq_prompting_count": post_tcc_prompting_hits,
+    "post_tcc_inspect_log_rc": post_tcc_log_rc,
+    "post_tcc_inspect_log_timed_out": post_tcc_log_timed_out,
+    "post_tcc_inspect_log_readable": post_tcc_log_readable,
 }
 if not ok_11:
-    failures.append(f"11_v040_elevation_and_tcc failed: el={el_ok} tcc={tcc_ok}({tcc_code}) reset={reset_ok}({reset_code})")
+    failures.append(
+        f"11_v040_elevation_and_tcc failed: el={el_ok} tcc={tcc_ok}({tcc_code}/{tcc_detail_code}) reset={reset_ok}({reset_code}/{reset_detail_code}) post_prompts={post_tcc_prompting_hits}"
+    )
 
 # 6. Clean rollback: bootout + confirm launchctl print gone + HOST_UNAVAILABLE (exit 12)
 subprocess.run(["launchctl", "bootout", f"gui/{uid_val}/{host_label}"], capture_output=True, timeout=10.0)

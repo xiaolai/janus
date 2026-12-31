@@ -355,7 +355,7 @@ SYNTHETIC_INPUT_JSON='{"ok":false,"hv_vmm_present":null,"result_code":null,"deta
 FLOCK_JSON='{"ok":false,"second_rc":null,"socket_intact":false,"primary_health_ok":false}'
 CLI_ONBOARDING_JSON='{"ok":false,"help_ok":false,"allowlist_init_ok":false,"allowlist_add_ok":false,"allowlist_check_ok":false,"doctor_ok":false}'
 WINDOWS_CAPTURE_JSON='{"ok":false,"windows_list_ok":false,"windows_list_code":null,"capture_out_ok":false,"capture_code":null}'
-V040_JSON='{"ok":false,"version_ok":false,"health_fields_ok":false,"elevation_status_ok":false,"tcc_inspect_ok":false,"tcc_inspect_code":null,"tcc_reset_stepup_denied_ok":false}'
+V040_JSON='{"ok":false,"version_ok":false,"health_fields_ok":false,"elevation_status_ok":false,"tcc_inspect_ok":false,"tcc_inspect_code":null,"tcc_inspect_detail_code":null,"tcc_reset_stepup_denied_ok":false,"tcc_reset_code":null,"tcc_reset_detail_code":null}'
 
 if [[ "${AQUA_OK}" -eq 1 ]]; then
   SOCK_PATH="${WORK_DIR}/c.sock"
@@ -770,7 +770,10 @@ res = {
     "elevation_status_ok": False,
     "tcc_inspect_ok": False,
     "tcc_inspect_code": None,
+    "tcc_inspect_detail_code": None,
     "tcc_reset_stepup_denied_ok": False,
+    "tcc_reset_code": None,
+    "tcc_reset_detail_code": None,
 }
 try:
     ph = subprocess.run([cli_bin, "health", "--socket", sock_path], capture_output=True, text=True, timeout=10.0)
@@ -805,15 +808,35 @@ try:
     else:
         et = ot.get("error") or {}
         res["tcc_inspect_code"] = et.get("code")
-        res["tcc_inspect_ok"] = (pt.returncode == 11 and et.get("code") == "PERMISSION_REQUIRED")
+        res["tcc_inspect_detail_code"] = et.get("detailCode")
+        res["tcc_inspect_ok"] = (
+            pt.returncode == 11
+            and et.get("code") == "PERMISSION_REQUIRED"
+            and et.get("detailCode") == "fda_required"
+        )
 
     pr = subprocess.run([cli_bin, "call", "tcc.reset", "--socket", sock_path], capture_output=True, text=True, timeout=10.0)
     or_obj = json.loads(pr.stdout.strip()) if pr.stdout.strip() else {}
     er = or_obj.get("error") or {}
+    r_code = er.get("code")
+    r_detail = er.get("detailCode")
+    res["tcc_reset_code"] = r_code
+    res["tcc_reset_detail_code"] = r_detail
     res["tcc_reset_stepup_denied_ok"] = (
-        pr.returncode in (10, 11)
+        pr.returncode in (10, 11, 14)
         and or_obj.get("ok") is False
-        and er.get("code") in ("PERMISSION_REQUIRED", "POLICY_DENIED", "TARGET_DEGRADED")
+        and r_code in ("PERMISSION_REQUIRED", "POLICY_DENIED", "TARGET_DEGRADED")
+        and r_detail != "capability_not_registered"
+        and r_detail in (
+            "totp_not_enrolled",
+            "step_up_required",
+            "totp_locked_out",
+            "totp_invalid",
+            "totp_replayed",
+            "totp_code_required",
+            "totp_seed_unavailable",
+            "lease_invalid_or_expired",
+        )
     )
 
     res["ok"] = bool(

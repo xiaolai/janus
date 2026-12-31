@@ -23,6 +23,14 @@ public final class JanusHostRuntime: @unchecked Sendable {
     public let totpVerifier: TOTPVerifier
     public let leaseStore: ElevationLeaseStore
 
+    private let elevationCallbackLock = NSLock()
+    private var _onElevationStateChanged: (@Sendable () -> Void)?
+    /// Invoked whenever elevation state mutates (enrollment, unenrollment, grant, or revoke).
+    public var onElevationStateChanged: (@Sendable () -> Void)? {
+        get { elevationCallbackLock.withLock { _onElevationStateChanged } }
+        set { elevationCallbackLock.withLock { _onElevationStateChanged = newValue } }
+    }
+
     public static let syntheticHostTargetID = "__host__"
     public static let syntheticHostTarget = AllowlistTarget(
         id: syntheticHostTargetID,
@@ -137,6 +145,7 @@ public final class JanusHostRuntime: @unchecked Sendable {
         _ = leaseStore.revokeAll()
         let base32 = TOTPEngine.base32Encode(secret)
         let uri = TOTPEngine.otpauthURI(secretBase32: base32, account: account, issuer: issuer)
+        notifyElevationStateChanged()
         return (base32, uri)
     }
 
@@ -147,6 +156,7 @@ public final class JanusHostRuntime: @unchecked Sendable {
         try totpStore.deleteSeed()
         totpVerifier.reset()
         _ = leaseStore.revokeAll()
+        notifyElevationStateChanged()
     }
 
     public func elevationStatusSnapshot() -> ElevationStatusResult {
@@ -159,12 +169,24 @@ public final class JanusHostRuntime: @unchecked Sendable {
 
     @discardableResult
     public func revokeElevationLease(id leaseId: String) -> Bool {
-        leaseStore.revoke(leaseId: leaseId)
+        let removed = leaseStore.revoke(leaseId: leaseId)
+        if removed {
+            notifyElevationStateChanged()
+        }
+        return removed
     }
 
     @discardableResult
     public func revokeAllElevationLeases() -> Int {
-        leaseStore.revokeAll()
+        let count = leaseStore.revokeAll()
+        if count > 0 {
+            notifyElevationStateChanged()
+        }
+        return count
+    }
+
+    private func notifyElevationStateChanged() {
+        onElevationStateChanged?()
     }
 
     public func buildHealthReport() -> HealthReport {
@@ -490,6 +512,8 @@ public final class JanusHostRuntime: @unchecked Sendable {
         // Step 3b: Enforce formally proved step_up_gate for tcc.reset (opKind 14).
         var usedLeaseId: String?
         var forwardedRequest = request
+        let maxDeadlineMs = min(request.deadlineMs, provider.descriptor.maxDeadlineMs)
+        var effectiveDeadlineMs = maxDeadlineMs
         if request.operation == JanusOperation.tccReset {
             switch evaluateStepUpForRequest(request, scope: JanusOperation.tccReset) {
             case .success(let leaseId):
@@ -505,6 +529,22 @@ public final class JanusHostRuntime: @unchecked Sendable {
                 ), attributionId: attributionId, reply: reply)
                 return
             }
+            let remainingMs = maxDeadlineMs - elapsedMs(since: startNs)
+            if remainingMs <= 0 {
+                finish(request: request, peer: peer, policyVersion: activeAllowlist.policyVersion, startNs: startNs, response: .failure(
+                    requestId: request.requestId,
+                    operation: request.operation,
+                    policyVersion: activeAllowlist.policyVersion,
+                    durationMs: elapsedMs(since: startNs),
+                    error: JanusError(
+                        code: .deadlineExceeded,
+                        service: provider.descriptor.requiredService,
+                        detailCode: "worker_deadline_exceeded"
+                    )
+                ), attributionId: attributionId, reply: reply)
+                return
+            }
+            effectiveDeadlineMs = remainingMs
         }
 
         // Step 4: Per-(targetID, op) Admission & CircuitBreaker check
@@ -528,7 +568,7 @@ public final class JanusHostRuntime: @unchecked Sendable {
         }
 
         // Step 5: Submit onto (targetID, op)'s dedicated non-cooperative serial DispatchQueue
-        let deadlineMs = min(request.deadlineMs, provider.descriptor.maxDeadlineMs)
+        let deadlineMs = effectiveDeadlineMs
         let capturedUsedLeaseId = usedLeaseId
         let capturedForwardedRequest = forwardedRequest
         let submitted = workerPool.submit(
@@ -676,8 +716,30 @@ public final class JanusHostRuntime: @unchecked Sendable {
             ), attributionId: attributionId, reply: reply)
 
         case JanusOperation.elevationRevoke:
-            let requestedID = request.params?["leaseId"] ?? request.params?["lease"]
-            if let requestedID, !requestedID.isEmpty {
+            let leaseIdParam = request.params?["leaseId"]
+            let leaseParam = request.params?["lease"]
+            if leaseIdParam != nil || leaseParam != nil {
+                if let id = leaseIdParam, id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    finish(request: request, peer: peer, policyVersion: policyVersion, startNs: startNs, response: .failure(
+                        requestId: request.requestId,
+                        operation: request.operation,
+                        policyVersion: policyVersion,
+                        durationMs: elapsedMs(since: startNs),
+                        error: JanusError(code: .invalidRequest, detailCode: "invalid_lease_id")
+                    ), attributionId: attributionId, reply: reply)
+                    return
+                }
+                if let id = leaseParam, id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    finish(request: request, peer: peer, policyVersion: policyVersion, startNs: startNs, response: .failure(
+                        requestId: request.requestId,
+                        operation: request.operation,
+                        policyVersion: policyVersion,
+                        durationMs: elapsedMs(since: startNs),
+                        error: JanusError(code: .invalidRequest, detailCode: "invalid_lease_id")
+                    ), attributionId: attributionId, reply: reply)
+                    return
+                }
+                let requestedID = leaseIdParam ?? leaseParam ?? ""
                 guard AllowlistLoader.isSafeToken(requestedID, maxLength: 64) else {
                     finish(request: request, peer: peer, policyVersion: policyVersion, startNs: startNs, response: .failure(
                         requestId: request.requestId,
@@ -689,6 +751,9 @@ public final class JanusHostRuntime: @unchecked Sendable {
                     return
                 }
                 let removed = leaseStore.revoke(leaseId: requestedID)
+                if removed {
+                    notifyElevationStateChanged()
+                }
                 finish(request: request, peer: peer, policyVersion: policyVersion, startNs: startNs, response: .success(
                     requestId: request.requestId,
                     operation: request.operation,
@@ -702,6 +767,9 @@ public final class JanusHostRuntime: @unchecked Sendable {
                 ), attributionId: attributionId, reply: reply)
             } else {
                 let count = leaseStore.revokeAll()
+                if count > 0 {
+                    notifyElevationStateChanged()
+                }
                 finish(request: request, peer: peer, policyVersion: policyVersion, startNs: startNs, response: .success(
                     requestId: request.requestId,
                     operation: request.operation,
@@ -716,6 +784,10 @@ public final class JanusHostRuntime: @unchecked Sendable {
             }
 
         case JanusOperation.elevationGrant:
+            let effectiveDeadlineMs = min(request.deadlineMs, JanusProtocolConstants.maxDeadlineMs)
+            let (deadlineNs, deadlineOverflow) = startNs.addingReportingOverflow(UInt64(max(0, effectiveDeadlineMs)) * 1_000_000)
+            let effectiveDeadlineNs = deadlineOverflow ? UInt64.max : deadlineNs
+
             let scope = request.params?["scope"] ?? JanusOperation.tccReset
             guard ElevationLeaseStore.allowedScopes.contains(scope) else {
                 finish(request: request, peer: peer, policyVersion: policyVersion, startNs: startNs, response: .failure(
@@ -747,10 +819,32 @@ public final class JanusHostRuntime: @unchecked Sendable {
                 durationSeconds = ElevationLeaseStore.defaultDurationSeconds
             }
 
+            if DispatchTime.now().uptimeNanoseconds >= effectiveDeadlineNs {
+                finish(request: request, peer: peer, policyVersion: policyVersion, startNs: startNs, response: .failure(
+                    requestId: request.requestId,
+                    operation: request.operation,
+                    policyVersion: policyVersion,
+                    durationMs: elapsedMs(since: startNs),
+                    error: JanusError(code: .deadlineExceeded, detailCode: "elevation_deadline_exceeded")
+                ), attributionId: attributionId, reply: reply)
+                return
+            }
+
             switch evaluateTOTPOnly(for: request) {
             case .success:
+                if DispatchTime.now().uptimeNanoseconds >= effectiveDeadlineNs {
+                    finish(request: request, peer: peer, policyVersion: policyVersion, startNs: startNs, response: .failure(
+                        requestId: request.requestId,
+                        operation: request.operation,
+                        policyVersion: policyVersion,
+                        durationMs: elapsedMs(since: startNs),
+                        error: JanusError(code: .deadlineExceeded, detailCode: "elevation_deadline_exceeded")
+                    ), attributionId: attributionId, reply: reply)
+                    return
+                }
                 do {
                     let lease = try leaseStore.grant(scope: scope, durationSeconds: durationSeconds)
+                    notifyElevationStateChanged()
                     finish(request: request, peer: peer, policyVersion: policyVersion, startNs: startNs, response: .success(
                         requestId: request.requestId,
                         operation: request.operation,

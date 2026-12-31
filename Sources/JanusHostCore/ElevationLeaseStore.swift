@@ -22,22 +22,26 @@ public final class ElevationLeaseStore: @unchecked Sendable {
         let scope: String
         let issuedAt: Date
         let expiresAt: Date
+        let expiresAtUptimeNs: UInt64
     }
 
     private let minDuration: Int
     private let maxDuration: Int
     private let clock: @Sendable () -> Date
+    private let monotonicClock: @Sendable () -> UInt64
     private let lock = NSLock()
     private var leases: [String: StoredLease] = [:]
 
     public init(
         minDurationSeconds: Int = ElevationLeaseStore.minDurationSeconds,
         maxDurationSeconds: Int = ElevationLeaseStore.maxDurationSeconds,
-        clock: @escaping @Sendable () -> Date = { Date() }
+        clock: @escaping @Sendable () -> Date = { Date() },
+        monotonicClock: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }
     ) {
         self.minDuration = max(1, minDurationSeconds)
         self.maxDuration = max(self.minDuration, maxDurationSeconds)
         self.clock = clock
+        self.monotonicClock = monotonicClock
     }
 
     public func grant(
@@ -53,65 +57,75 @@ public final class ElevationLeaseStore: @unchecked Sendable {
 
         return lock.withLock {
             let now = clock()
-            pruneExpiredLocked(at: now)
+            let nowUptimeNs = monotonicClock()
+            pruneExpiredLocked(atUptimeNs: nowUptimeNs)
             let leaseId = "lease-\(UUID().uuidString.lowercased())"
             let expiresAt = now.addingTimeInterval(TimeInterval(durationSeconds))
+            let (durationNs, mulOverflow) = UInt64(durationSeconds).multipliedReportingOverflow(by: 1_000_000_000)
+            let expiresAtUptimeNs: UInt64
+            if mulOverflow {
+                expiresAtUptimeNs = UInt64.max
+            } else {
+                let (sum, addOverflow) = nowUptimeNs.addingReportingOverflow(durationNs)
+                expiresAtUptimeNs = addOverflow ? UInt64.max : sum
+            }
             let stored = StoredLease(
                 leaseId: leaseId,
                 scope: scope,
                 issuedAt: now,
-                expiresAt: expiresAt
+                expiresAt: expiresAt,
+                expiresAtUptimeNs: expiresAtUptimeNs
             )
             leases[leaseId] = stored
-            return Self.summarize(stored, at: now)
+            return Self.summarize(stored, atUptimeNs: nowUptimeNs)
         }
     }
 
     public func hasActiveLease(for scope: String) -> Bool {
         lock.withLock {
-            let now = clock()
-            pruneExpiredLocked(at: now)
-            return leases.values.contains { $0.scope == scope && $0.expiresAt > now }
+            let nowUptimeNs = monotonicClock()
+            pruneExpiredLocked(atUptimeNs: nowUptimeNs)
+            return leases.values.contains { $0.scope == scope && $0.expiresAtUptimeNs > nowUptimeNs }
         }
     }
 
     /// Returns the longest-remaining active lease matching `scope`, or the specific `leaseId` when supplied.
     public func activeLease(id leaseId: String? = nil, for scope: String) -> ElevationLeaseSummary? {
         lock.withLock {
-            let now = clock()
-            pruneExpiredLocked(at: now)
+            let nowUptimeNs = monotonicClock()
+            pruneExpiredLocked(atUptimeNs: nowUptimeNs)
             if let leaseId {
-                guard let stored = leases[leaseId], stored.scope == scope, stored.expiresAt > now else {
+                guard let stored = leases[leaseId], stored.scope == scope, stored.expiresAtUptimeNs > nowUptimeNs else {
                     return nil
                 }
-                return Self.summarize(stored, at: now)
+                return Self.summarize(stored, atUptimeNs: nowUptimeNs)
             }
             let matching = leases.values
-                .filter { $0.scope == scope && $0.expiresAt > now }
-                .sorted { $0.expiresAt > $1.expiresAt }
-            return matching.first.map { Self.summarize($0, at: now) }
+                .filter { $0.scope == scope && $0.expiresAtUptimeNs > nowUptimeNs }
+                .sorted { $0.expiresAtUptimeNs > $1.expiresAtUptimeNs }
+            return matching.first.map { Self.summarize($0, atUptimeNs: nowUptimeNs) }
         }
     }
 
     public func activeLeases() -> [ElevationLeaseSummary] {
         lock.withLock {
-            let now = clock()
-            pruneExpiredLocked(at: now)
+            let nowUptimeNs = monotonicClock()
+            pruneExpiredLocked(atUptimeNs: nowUptimeNs)
             return leases.values
                 .sorted {
-                    if $0.expiresAt != $1.expiresAt {
-                        return $0.expiresAt < $1.expiresAt
+                    if $0.expiresAtUptimeNs != $1.expiresAtUptimeNs {
+                        return $0.expiresAtUptimeNs < $1.expiresAtUptimeNs
                     }
                     return $0.leaseId < $1.leaseId
                 }
-                .map { Self.summarize($0, at: now) }
+                .map { Self.summarize($0, atUptimeNs: nowUptimeNs) }
         }
     }
 
     public func activeCount() -> Int {
         lock.withLock {
-            let now = clock()
-            pruneExpiredLocked(at: now)
+            let nowUptimeNs = monotonicClock()
+            pruneExpiredLocked(atUptimeNs: nowUptimeNs)
             return leases.count
         }
     }
@@ -119,8 +133,8 @@ public final class ElevationLeaseStore: @unchecked Sendable {
     @discardableResult
     public func revoke(leaseId: String) -> Bool {
         lock.withLock {
-            let now = clock()
-            pruneExpiredLocked(at: now)
+            let nowUptimeNs = monotonicClock()
+            pruneExpiredLocked(atUptimeNs: nowUptimeNs)
             return leases.removeValue(forKey: leaseId) != nil
         }
     }
@@ -128,8 +142,8 @@ public final class ElevationLeaseStore: @unchecked Sendable {
     @discardableResult
     public func revokeAll() -> Int {
         lock.withLock {
-            let now = clock()
-            pruneExpiredLocked(at: now)
+            let nowUptimeNs = monotonicClock()
+            pruneExpiredLocked(atUptimeNs: nowUptimeNs)
             let count = leases.count
             leases.removeAll()
             return count
@@ -150,12 +164,21 @@ public final class ElevationLeaseStore: @unchecked Sendable {
         )
     }
 
-    private func pruneExpiredLocked(at now: Date) {
-        leases = leases.filter { $0.value.expiresAt > now }
+    private func pruneExpiredLocked(atUptimeNs nowUptimeNs: UInt64) {
+        leases = leases.filter { $0.value.expiresAtUptimeNs > nowUptimeNs }
     }
 
-    private static func summarize(_ stored: StoredLease, at now: Date) -> ElevationLeaseSummary {
-        let remaining = max(0, Int(ceil(stored.expiresAt.timeIntervalSince(now))))
+    private static func summarize(_ stored: StoredLease, atUptimeNs nowUptimeNs: UInt64) -> ElevationLeaseSummary {
+        let remaining: Int
+        if stored.expiresAtUptimeNs > nowUptimeNs {
+            let remainingNs = stored.expiresAtUptimeNs - nowUptimeNs
+            let wholeSeconds = remainingNs / 1_000_000_000
+            let remainderNs = remainingNs % 1_000_000_000
+            let ceilSeconds = (remainderNs > 0 && wholeSeconds < UInt64.max) ? wholeSeconds + 1 : wholeSeconds
+            remaining = Int(min(ceilSeconds, UInt64(Int.max)))
+        } else {
+            remaining = 0
+        }
         return ElevationLeaseSummary(
             leaseId: stored.leaseId,
             scope: stored.scope,

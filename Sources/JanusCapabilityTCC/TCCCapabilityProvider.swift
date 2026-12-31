@@ -54,6 +54,14 @@ public enum TCCResetCommandBuilder {
         guard argv.count == 3, argv[0] == "reset" else {
             throw CapabilityError(code: .policyDenied, service: "FullDiskAccess", detailCode: "invalid_tccutil_argv")
         }
+        if DispatchTime.now() >= deadline {
+            throw CapabilityError(
+                code: .deadlineExceeded,
+                service: "FullDiskAccess",
+                detailCode: "tccutil_timeout",
+                isHangFailure: true
+            )
+        }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: tccutilExecutablePath)
         process.arguments = argv

@@ -990,17 +990,37 @@ final class JanusMCPTests: XCTestCase {
         XCTAssertEqual((preLines[9]["result"] as? [String: Any])?["isError"] as? Bool, false)
         XCTAssertEqual((preLines[10]["result"] as? [String: Any])?["isError"] as? Bool, false)
 
-        // 2. tcc.reset with leaseId, elevation.revoke, and verify revoked lease fails closed
+        // 2. Reject empty/whitespace leaseId/lease on elevation.revoke without revoking active leases
+        let badRevokeLines = try runMCPSession(
+            binaryURL: mcpBinary,
+            socketPath: socketPath,
+            requests: [
+                #"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"elevation.revoke","arguments":{"leaseId":""}}}"#,
+                #"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"elevation.revoke","arguments":{"leaseId":"   "}}}"#,
+                #"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"elevation.revoke","arguments":{"lease":""}}}"#,
+                #"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"elevation.revoke","arguments":{"lease":"   "}}}"#,
+            ]
+        )
+        XCTAssertEqual(badRevokeLines.count, 4)
+        for idx in 0...3 {
+            let errObj = badRevokeLines[idx]["error"] as? [String: Any]
+            XCTAssertEqual(errObj?["code"] as? Int, -32602)
+            XCTAssertTrue(((errObj?["message"] as? String) ?? "").contains("invalid_lease_id"))
+        }
+        XCTAssertEqual(leaseStore.activeCount(), 1)
+
+        // 3. tcc.reset with leaseId, elevation.revoke, and verify revoked lease fails closed
         let postLines = try runMCPSession(
             binaryURL: mcpBinary,
             socketPath: socketPath,
             requests: [
-                "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"tcc.reset\",\"arguments\":{\"service\":\"kTCCServiceAccessibility\",\"bundleId\":\"com.example.Orphan\",\"leaseId\":\"\(leaseId)\"}}}",
-                "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"elevation.revoke\",\"arguments\":{\"leaseId\":\"\(leaseId)\"}}}",
-                "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"tcc.reset\",\"arguments\":{\"service\":\"kTCCServiceAccessibility\",\"bundleId\":\"com.example.Orphan\",\"leaseId\":\"\(leaseId)\"}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":\"tcc.reset\",\"arguments\":{\"service\":\"kTCCServiceAccessibility\",\"bundleId\":\"com.example.Orphan\",\"leaseId\":\"\(leaseId)\"}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"tools/call\",\"params\":{\"name\":\"elevation.revoke\",\"arguments\":{\"leaseId\":\"\(leaseId)\"}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"tools/call\",\"params\":{\"name\":\"tcc.reset\",\"arguments\":{\"service\":\"kTCCServiceAccessibility\",\"bundleId\":\"com.example.Orphan\",\"leaseId\":\"\(leaseId)\"}}}",
             ]
         )
         XCTAssertEqual(postLines.count, 3)
+
         let resetRes = postLines[0]["result"] as? [String: Any]
         XCTAssertEqual(resetRes?["isError"] as? Bool, false)
         let resetVal = ((resetRes?["structuredContent"] as? [String: Any])?["payload"] as? [String: Any])?["value"] as? [String: Any]
@@ -1223,6 +1243,22 @@ final class JanusMCPTests: XCTestCase {
         XCTAssertEqual(doc2JSON["totpEnrolled"] as? Bool, true)
         XCTAssertEqual(doc2JSON["activeElevationLeases"] as? Int, 1)
         XCTAssertEqual(doc2JSON["fullDiskAccess"] as? String, "granted")
+        let doc2Elevation = try XCTUnwrap(doc2JSON["elevationStatus"] as? [String: Any])
+        let doc2ActiveLeases = try XCTUnwrap(doc2Elevation["activeLeases"] as? [[String: Any]])
+        XCTAssertTrue(doc2ActiveLeases.contains { ($0["leaseId"] as? String) == leaseId })
+
+        // Empty/whitespace --lease rejected before dispatch on call & elevate revoke
+        for badLeaseArgs in [
+            ["call", "elevation.revoke", "--socket", socketPath, "--lease", ""],
+            ["call", "elevation.revoke", "--socket", socketPath, "--lease", "   "],
+            ["elevate", "revoke", "--socket", socketPath, "--lease", ""],
+            ["elevate", "revoke", "--socket", socketPath, "--lease", "   "],
+        ] {
+            let badLeaseRes = try runCLI(binaryURL: cliBinary, arguments: badLeaseArgs)
+            XCTAssertEqual(badLeaseRes.status, JanusErrorCode.invalidRequest.cliExitCode, "Expected exit 2 for \(badLeaseArgs)")
+            XCTAssertEqual((try parseJSONObject(badLeaseRes.stdout)["error"] as? [String: Any])?["detailCode"] as? String, "invalid_lease_id")
+        }
+        XCTAssertEqual(leaseStore.activeCount(), 1)
 
         let inspectCLI = try runCLI(binaryURL: cliBinary, arguments: ["tcc", "inspect", "--socket", socketPath, "--json"])
         XCTAssertEqual(inspectCLI.status, 0)

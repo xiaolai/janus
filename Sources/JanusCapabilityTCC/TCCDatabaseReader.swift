@@ -120,48 +120,54 @@ public struct TCCDatabaseReader: Sendable {
             }
             defer { sqlite3_finalize(statement) }
 
-            databasesRead.append(source.scope)
+            var sourceEntries: [TCCEntry] = []
+            var stepRC = sqlite3_step(statement)
+            while stepRC == SQLITE_ROW {
+                if let servicePtr = sqlite3_column_text(statement, 0),
+                   let clientPtr = sqlite3_column_text(statement, 1) {
+                    let service = String(cString: servicePtr)
+                    let client = String(cString: clientPtr)
+                    let clientType = Int(sqlite3_column_int(statement, 2))
+                    let authValue = Int(sqlite3_column_int(statement, 3))
 
-            while sqlite3_step(statement) == SQLITE_ROW {
-                guard let servicePtr = sqlite3_column_text(statement, 0),
-                      let clientPtr = sqlite3_column_text(statement, 1) else {
-                    continue
+                    let authReason: Int? = (hasAuthReason && sqlite3_column_type(statement, 4) != SQLITE_NULL)
+                        ? Int(sqlite3_column_int(statement, 4))
+                        : nil
+
+                    let csreqData: Data?
+                    if hasCSReq,
+                       sqlite3_column_type(statement, 5) == SQLITE_BLOB,
+                       let blobPtr = sqlite3_column_blob(statement, 5) {
+                        let count = Int(sqlite3_column_bytes(statement, 5))
+                        csreqData = count > 0 ? Data(bytes: blobPtr, count: count) : nil
+                    } else {
+                        csreqData = nil
+                    }
+
+                    let lastModified: Int64? = (hasLastModified && sqlite3_column_type(statement, 6) != SQLITE_NULL)
+                        ? sqlite3_column_int64(statement, 6)
+                        : nil
+
+                    let entry = classifyRow(
+                        scope: source.scope,
+                        service: service,
+                        client: client,
+                        clientType: clientType,
+                        authValue: authValue,
+                        authReason: authReason,
+                        csreqData: csreqData,
+                        lastModified: lastModified
+                    )
+                    sourceEntries.append(entry)
                 }
-                let service = String(cString: servicePtr)
-                let client = String(cString: clientPtr)
-                let clientType = Int(sqlite3_column_int(statement, 2))
-                let authValue = Int(sqlite3_column_int(statement, 3))
-
-                let authReason: Int? = (hasAuthReason && sqlite3_column_type(statement, 4) != SQLITE_NULL)
-                    ? Int(sqlite3_column_int(statement, 4))
-                    : nil
-
-                let csreqData: Data?
-                if hasCSReq,
-                   sqlite3_column_type(statement, 5) == SQLITE_BLOB,
-                   let blobPtr = sqlite3_column_blob(statement, 5) {
-                    let count = Int(sqlite3_column_bytes(statement, 5))
-                    csreqData = count > 0 ? Data(bytes: blobPtr, count: count) : nil
-                } else {
-                    csreqData = nil
-                }
-
-                let lastModified: Int64? = (hasLastModified && sqlite3_column_type(statement, 6) != SQLITE_NULL)
-                    ? sqlite3_column_int64(statement, 6)
-                    : nil
-
-                let entry = classifyRow(
-                    scope: source.scope,
-                    service: service,
-                    client: client,
-                    clientType: clientType,
-                    authValue: authValue,
-                    authReason: authReason,
-                    csreqData: csreqData,
-                    lastModified: lastModified
-                )
-                allEntries.append(entry)
+                stepRC = sqlite3_step(statement)
             }
+            guard stepRC == SQLITE_DONE else {
+                skippedDatabases.append("\(source.scope):query_error_\(stepRC)")
+                continue
+            }
+            databasesRead.append(source.scope)
+            allEntries.append(contentsOf: sourceEntries)
         }
 
         var counts: [String: Int] = [

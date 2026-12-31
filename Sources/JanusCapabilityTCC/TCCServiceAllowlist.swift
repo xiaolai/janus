@@ -108,7 +108,7 @@ public enum TCCServiceAllowlist {
         TCCServiceInfo(
             service: "kTCCServiceSystemPolicyAppBundles",
             tccutilName: "SystemPolicyAppBundles",
-            settingsPaneURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"
+            settingsPaneURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles"
         ),
         TCCServiceInfo(
             service: "kTCCServiceSystemPolicyDeveloperFiles",

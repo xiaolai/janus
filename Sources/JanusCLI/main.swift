@@ -104,6 +104,9 @@ private enum JanusCLI {
                 ]
                 for (flag, paramKey) in flagToParam {
                     if let val = try optionalFlagValue(flag, in: callArgs, operation: op) {
+                        if flag == "--lease", val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            throw JanusError(code: .invalidRequest, detailCode: "invalid_lease_id")
+                        }
                         params[paramKey] = val
                     }
                 }
@@ -454,7 +457,7 @@ private enum JanusCLI {
                     "bundleId": bundleId,
                 ]
                 if let leaseId {
-                    guard !leaseId.isEmpty else {
+                    guard !leaseId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                         throw JanusError(code: .invalidRequest, detailCode: "invalid_lease_id")
                     }
                     params["leaseId"] = leaseId
@@ -569,7 +572,7 @@ private enum JanusCLI {
                 try StepUpCLI.validateKnownFlags(in: rest, valueFlags: elevateRevokeValueFlags, boolFlags: ["--json"])
                 var params: [String: String] = [:]
                 if let leaseId = try optionalFlagValue("--lease", in: rest, operation: op) {
-                    guard !leaseId.isEmpty else {
+                    guard !leaseId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                         throw JanusError(code: .invalidRequest, detailCode: "invalid_lease_id")
                     }
                     params["leaseId"] = leaseId

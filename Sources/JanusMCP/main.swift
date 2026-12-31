@@ -544,6 +544,18 @@ private enum JanusMCPServer {
             args = [:]
         }
 
+        if toolName == JanusOperation.elevationRevoke {
+            for key in ["leaseId", "lease"] {
+                if let rawVal = args[key] {
+                    guard !isBoolean(rawVal), let strVal = rawVal as? String,
+                          !strVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        writeRPCError(id: id, code: -32602, message: "Invalid argument: invalid_lease_id")
+                        return
+                    }
+                }
+            }
+        }
+
         let allowedKeys = allowedArgumentKeys(for: toolName)
         for key in args.keys where !allowedKeys.contains(key) {
             writeRPCError(id: id, code: -32602, message: "Unknown argument: \(key)")

@@ -4,6 +4,7 @@ import JanusHostCore
 import JanusPolicy
 import JanusProtocol
 import JanusTransport
+import Security
 import XCTest
 
 private struct TestAllowPeer: PeerAuthenticator {
@@ -34,6 +35,65 @@ private final class MutableClock: @unchecked Sendable {
     func advance(seconds: TimeInterval) {
         lock.withLock { current = current.addingTimeInterval(seconds) }
     }
+}
+
+private final class MutableMonotonicClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var currentNs: UInt64
+
+    init(_ initialNs: UInt64 = 1_000_000_000_000) {
+        self.currentNs = initialNs
+    }
+
+    func nowNs() -> UInt64 {
+        lock.withLock { currentNs }
+    }
+
+    func advance(seconds: UInt64) {
+        lock.withLock { currentNs += seconds * 1_000_000_000 }
+    }
+}
+
+private final class SlowTOTPSeedStore: TOTPSeedStoring, @unchecked Sendable {
+    private let inner = InMemoryTOTPSeedStore()
+    private let delaySeconds: TimeInterval
+    private let delayOnLoad: Bool
+    private let delayOnHasSeed: Bool
+
+    init(delayMs: Int, delayOnLoad: Bool = true, delayOnHasSeed: Bool = false) {
+        self.delaySeconds = Double(delayMs) / 1000.0
+        self.delayOnLoad = delayOnLoad
+        self.delayOnHasSeed = delayOnHasSeed
+    }
+
+    func loadSeed() throws -> Data? {
+        if delayOnLoad {
+            Thread.sleep(forTimeInterval: delaySeconds)
+        }
+        return try inner.loadSeed()
+    }
+
+    func saveSeed(_ seed: Data) throws {
+        try inner.saveSeed(seed)
+    }
+
+    func deleteSeed() throws {
+        try inner.deleteSeed()
+    }
+
+    func hasSeed() -> Bool {
+        if delayOnHasSeed {
+            Thread.sleep(forTimeInterval: delaySeconds)
+        }
+        return inner.hasSeed()
+    }
+}
+
+private final class ThreadSafeCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+    func increment() { lock.withLock { value += 1 } }
+    func get() -> Int { lock.withLock { value } }
 }
 
 private final class StubTCCInspectProvider: CapabilityProvider, @unchecked Sendable {
@@ -211,7 +271,8 @@ final class StepUpAndTOTPRuntimeTests: XCTestCase {
 
     func testElevationLeaseStoreBoundsExpiryAndRevocation() throws {
         let clock = MutableClock(Date(timeIntervalSince1970: 1_700_000_000))
-        let store = ElevationLeaseStore(clock: { clock.now() })
+        let mono = MutableMonotonicClock()
+        let store = ElevationLeaseStore(clock: { clock.now() }, monotonicClock: { mono.nowNs() })
 
         // Bounds & scope enforced
         XCTAssertThrowsError(try store.grant(scope: "unknown.op", durationSeconds: 300))
@@ -225,6 +286,7 @@ final class StepUpAndTOTPRuntimeTests: XCTestCase {
 
         // l1 expires at +60s while l2 remains
         clock.advance(seconds: 60)
+        mono.advance(seconds: 60)
         XCTAssertEqual(store.activeCount(), 1)
         XCTAssertNil(store.activeLease(id: l1.leaseId, for: JanusOperation.tccReset))
         XCTAssertEqual(store.activeLease(id: l2.leaseId, for: JanusOperation.tccReset)?.leaseId, l2.leaseId)
@@ -239,6 +301,290 @@ final class StepUpAndTOTPRuntimeTests: XCTestCase {
         _ = try store.grant(scope: JanusOperation.tccReset, durationSeconds: 240)
         XCTAssertEqual(store.revokeAll(), 2)
         XCTAssertEqual(store.activeCount(), 0)
+    }
+
+    func testElevationLeaseStoreBackwardWallClockJumpDoesNotExtendLease() throws {
+        let clock = MutableClock(Date(timeIntervalSince1970: 1_700_000_000))
+        let mono = MutableMonotonicClock()
+        let store = ElevationLeaseStore(clock: { clock.now() }, monotonicClock: { mono.nowNs() })
+
+        let lease = try store.grant(scope: JanusOperation.tccReset, durationSeconds: 900)
+        XCTAssertEqual(lease.remainingSeconds, 900)
+
+        // Jump wall clock backward by 60s without advancing monotonic time.
+        clock.advance(seconds: -60)
+        XCTAssertEqual(store.activeLease(id: lease.leaseId, for: JanusOperation.tccReset)?.remainingSeconds, 900)
+
+        // Advance monotonic clock to 899s while wall clock remains 60s behind issue time.
+        mono.advance(seconds: 899)
+        XCTAssertTrue(store.hasActiveLease(for: JanusOperation.tccReset))
+        XCTAssertEqual(store.activeLease(id: lease.leaseId, for: JanusOperation.tccReset)?.remainingSeconds, 1)
+
+        // At 900s monotonic elapsed, lease expires even though wall clock still reads +840s.
+        mono.advance(seconds: 1)
+        XCTAssertFalse(store.hasActiveLease(for: JanusOperation.tccReset))
+        XCTAssertEqual(store.activeCount(), 0)
+        XCTAssertNil(store.activeLease(id: lease.leaseId, for: JanusOperation.tccReset))
+    }
+
+    func testTOTPVerifierEnrollmentConfirmationPreventsImmediateReplay() {
+        let secret = Data("12345678901234567890".utf8)
+        let clock = MutableClock(Date(timeIntervalSince1970: 1_700_000_010))
+        let verifier = TOTPVerifier(clock: { clock.now() })
+
+        let stepNow = TOTPEngine.timeStep(for: clock.now())
+        let codePrev = TOTPEngine.code(secret: secret, forCounter: UInt64(stepNow - 1))
+        let codeCurr = TOTPEngine.code(secret: secret, forCounter: UInt64(stepNow))
+        let codeNext = TOTPEngine.code(secret: secret, forCounter: UInt64(stepNow + 1))
+
+        XCTAssertNil(verifier.verifyEnrollmentCode(code: "bad!", secret: secret))
+        XCTAssertNil(verifier.verifyEnrollmentCode(code: codeCurr, secret: Data()))
+        XCTAssertEqual(verifier.failureCount(), 0)
+
+        let enrolledStep = verifier.verifyEnrollmentCode(code: codeCurr, secret: secret)
+        XCTAssertEqual(enrolledStep, UInt64(stepNow))
+        XCTAssertEqual(verifier.failureCount(), 0)
+        XCTAssertNil(verifier.lastStep())
+
+        verifier.reset(lastAcceptedStep: enrolledStep)
+        XCTAssertEqual(verifier.verify(code: codeCurr, secret: secret), .replayed)
+        XCTAssertEqual(verifier.verify(code: codePrev, secret: secret), .replayed)
+
+        clock.advance(seconds: 30)
+        XCTAssertEqual(verifier.verify(code: codeNext, secret: secret), .valid(matchedStep: stepNow + 1))
+    }
+
+    func testKeychainTOTPStoreInPlaceUpdateAndFailurePreservation() throws {
+        let service = "com.lixiaolai.janus.totp.test.\(UUID().uuidString)"
+        let store = KeychainTOTPStore(service: service)
+        defer { try? store.deleteSeed() }
+
+        let seed1 = Data(repeating: 0x11, count: 20)
+        let seed2 = Data(repeating: 0x22, count: 20)
+        let invalidSeed = Data(repeating: 0x33, count: 8)
+
+        do {
+            XCTAssertFalse(store.hasSeed())
+            XCTAssertNil(try store.loadSeed())
+
+            try store.saveSeed(seed1)
+            XCTAssertTrue(store.hasSeed())
+            XCTAssertEqual(try store.loadSeed(), seed1)
+
+            // Replace in place via SecItemUpdate
+            try store.saveSeed(seed2)
+            XCTAssertTrue(store.hasSeed())
+            XCTAssertEqual(try store.loadSeed(), seed2)
+
+            // Failed replacement must preserve existing seed2
+            XCTAssertThrowsError(try store.saveSeed(invalidSeed)) { error in
+                XCTAssertEqual(error as? KeychainTOTPError, .invalidSeedLength(8))
+            }
+            XCTAssertEqual(try store.loadSeed(), seed2)
+
+            try store.deleteSeed()
+            XCTAssertFalse(store.hasSeed())
+            XCTAssertNil(try store.loadSeed())
+        } catch KeychainTOTPError.osStatus(let status) where status == errSecInteractionNotAllowed || status == errSecAuthFailed {
+            throw XCTSkip("macOS login Keychain unavailable or locked (OSStatus \(status))")
+        }
+    }
+
+    func testElevationRevokeEmptyLeaseIDFailsAndCallbacksFire() throws {
+        let dir = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let auditPath = dir.appendingPathComponent("audit.log").path
+        let clock = MutableClock(Date(timeIntervalSince1970: 1_700_000_000))
+        let mono = MutableMonotonicClock()
+        let runtime = JanusHostRuntime(
+            socketPath: dir.appendingPathComponent("r.sock").path,
+            allowlist: .empty,
+            auditLog: try AuditLog(path: auditPath),
+            authenticator: TestAllowPeer(),
+            registry: CapabilityRegistry(providers: []),
+            sessionProvider: StaticSessionStateProvider(.guiAbsent),
+            totpStore: InMemoryTOTPSeedStore(),
+            totpVerifier: TOTPVerifier(clock: { clock.now() }),
+            leaseStore: ElevationLeaseStore(clock: { clock.now() }, monotonicClock: { mono.nowNs() })
+        )
+        let peer = try TestAllowPeer().authenticate(socketFD: -1)
+        let callbackCount = ThreadSafeCounter()
+        runtime.onElevationStateChanged = { callbackCount.increment() }
+
+        let enrolled = try runtime.enrollTOTP()
+        XCTAssertEqual(callbackCount.get(), 1)
+        let secret = try TOTPEngine.base32Decode(enrolled.secretBase32)
+        let code1 = TOTPEngine.code(secret: secret, forDate: clock.now())
+
+        let grantResp = sendDirectWorker(
+            runtime: runtime,
+            peer: peer,
+            request: JanusRequest(
+                requestId: "gr-cb",
+                operation: JanusOperation.elevationGrant,
+                params: ["scope": JanusOperation.tccReset, "durationSeconds": "120", "totp": code1]
+            )
+        )
+        XCTAssertTrue(grantResp.ok)
+        XCTAssertEqual(callbackCount.get(), 2)
+        guard case .elevationGrant(let granted) = grantResp.payload else {
+            return XCTFail("Expected elevationGrant payload")
+        }
+
+        // Empty or whitespace leaseId/lease must return INVALID_REQUEST and preserve active lease
+        for badParams in [
+            ["leaseId": ""],
+            ["leaseId": "   "],
+            ["lease": ""],
+            ["lease": "   "],
+            ["leaseId": granted.lease.leaseId, "lease": ""],
+        ] {
+            let badResp = sendDirectWorker(
+                runtime: runtime,
+                peer: peer,
+                request: JanusRequest(
+                    requestId: "rev-bad",
+                    operation: JanusOperation.elevationRevoke,
+                    params: badParams
+                )
+            )
+            XCTAssertFalse(badResp.ok)
+            XCTAssertEqual(badResp.error?.code, .invalidRequest)
+            XCTAssertEqual(badResp.error?.detailCode, "invalid_lease_id")
+        }
+        XCTAssertEqual(runtime.leaseStore.activeCount(), 1)
+        XCTAssertEqual(callbackCount.get(), 2)
+
+        // Revoking a valid lease fires callback
+        let revOne = sendDirectWorker(
+            runtime: runtime,
+            peer: peer,
+            request: JanusRequest(
+                requestId: "rev-one",
+                operation: JanusOperation.elevationRevoke,
+                params: ["leaseId": granted.lease.leaseId]
+            )
+        )
+        XCTAssertTrue(revOne.ok)
+        XCTAssertEqual(runtime.leaseStore.activeCount(), 0)
+        XCTAssertEqual(callbackCount.get(), 3)
+
+        // Omitted leaseId revokes all active leases
+        clock.advance(seconds: 30)
+        let code2 = TOTPEngine.code(secret: secret, forDate: clock.now())
+        _ = sendDirectWorker(
+            runtime: runtime,
+            peer: peer,
+            request: JanusRequest(
+                requestId: "gr-cb-2",
+                operation: JanusOperation.elevationGrant,
+                params: ["scope": JanusOperation.tccReset, "durationSeconds": "120", "totp": code2]
+            )
+        )
+        XCTAssertEqual(callbackCount.get(), 4)
+        let revAll = sendDirectWorker(
+            runtime: runtime,
+            peer: peer,
+            request: JanusRequest(requestId: "rev-all", operation: JanusOperation.elevationRevoke)
+        )
+        XCTAssertTrue(revAll.ok)
+        XCTAssertEqual(runtime.leaseStore.activeCount(), 0)
+        XCTAssertEqual(callbackCount.get(), 5)
+
+        // Direct runtime helpers & unenrollTOTP fire callbacks when mutating
+        let l3 = try runtime.leaseStore.grant(scope: JanusOperation.tccReset, durationSeconds: 120)
+        XCTAssertTrue(runtime.revokeElevationLease(id: l3.leaseId))
+        XCTAssertEqual(callbackCount.get(), 6)
+        XCTAssertFalse(runtime.revokeElevationLease(id: "lease-missing"))
+        XCTAssertEqual(callbackCount.get(), 6)
+
+        _ = try runtime.leaseStore.grant(scope: JanusOperation.tccReset, durationSeconds: 120)
+        XCTAssertEqual(runtime.revokeAllElevationLeases(), 1)
+        XCTAssertEqual(callbackCount.get(), 7)
+        XCTAssertEqual(runtime.revokeAllElevationLeases(), 0)
+        XCTAssertEqual(callbackCount.get(), 7)
+
+        try runtime.unenrollTOTP()
+        XCTAssertEqual(callbackCount.get(), 8)
+    }
+
+    func testElevationGrantAndTCCResetEnforceDeadlinesWithSlowSeedStore() throws {
+        let dir = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let auditPath = dir.appendingPathComponent("audit.log").path
+        let clock = MutableClock(Date(timeIntervalSince1970: 1_700_000_000))
+        let slowStore = SlowTOTPSeedStore(delayMs: 80, delayOnLoad: true)
+        let resetProvider = StubTCCResetProvider()
+        let leaseStore = ElevationLeaseStore(clock: { clock.now() })
+        let runtime = JanusHostRuntime(
+            socketPath: dir.appendingPathComponent("slow.sock").path,
+            allowlist: .empty,
+            auditLog: try AuditLog(path: auditPath),
+            authenticator: TestAllowPeer(),
+            registry: CapabilityRegistry(providers: [resetProvider]),
+            sessionProvider: StaticSessionStateProvider(.guiAbsent),
+            totpStore: slowStore,
+            totpVerifier: TOTPVerifier(clock: { clock.now() }),
+            leaseStore: leaseStore
+        )
+        let peer = try TestAllowPeer().authenticate(socketFD: -1)
+        let enrolled = try runtime.enrollTOTP()
+        let secret = try TOTPEngine.base32Decode(enrolled.secretBase32)
+        let code1 = TOTPEngine.code(secret: secret, forDate: clock.now())
+
+        let grantResp = sendDirectWorker(
+            runtime: runtime,
+            peer: peer,
+            request: JanusRequest(
+                requestId: "gr-slow",
+                operation: JanusOperation.elevationGrant,
+                deadlineMs: 30,
+                params: ["scope": JanusOperation.tccReset, "durationSeconds": "120", "totp": code1]
+            )
+        )
+        XCTAssertFalse(grantResp.ok)
+        XCTAssertEqual(grantResp.error?.code, .deadlineExceeded)
+        XCTAssertEqual(grantResp.error?.detailCode, "elevation_deadline_exceeded")
+        XCTAssertEqual(leaseStore.activeCount(), 0)
+
+        clock.advance(seconds: 30)
+        let code2 = TOTPEngine.code(secret: secret, forDate: clock.now())
+        let resetResp = sendDirectWorker(
+            runtime: runtime,
+            peer: peer,
+            request: JanusRequest(
+                requestId: "rst-slow",
+                operation: JanusOperation.tccReset,
+                deadlineMs: 30,
+                params: ["service": "kTCCServiceAccessibility", "bundleId": "com.example.Orphan", "totp": code2]
+            )
+        )
+        XCTAssertFalse(resetResp.ok)
+        XCTAssertEqual(resetResp.error?.code, .deadlineExceeded)
+        XCTAssertEqual(resetProvider.callCount, 0)
+    }
+
+    private func sendDirectWorker(
+        runtime: JanusHostRuntime,
+        peer: PeerIdentity,
+        request: JanusRequest
+    ) -> JanusResponse {
+        final class ResponseBox: @unchecked Sendable {
+            var response: JanusResponse?
+        }
+        let box = ResponseBox()
+        let exp = expectation(description: "worker reply \(request.requestId)")
+        runtime.handleWorkerRequest(request, peer: peer) { serverReply in
+            if let fd = serverReply.attachFD, fd >= 0 {
+                close(fd)
+            }
+            box.response = serverReply.response
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 2.0)
+        return box.response!
     }
 
     func testHostRuntimeStepUpTCCAndAuditRedaction() throws {
