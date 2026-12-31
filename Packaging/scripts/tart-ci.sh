@@ -148,7 +148,6 @@ mkdir -p "${STAGE_BASE}"
 chmod 700 "${STAGE_BASE}"
 WORK_DIR="$(mktemp -d "${STAGE_BASE}/ci.XXXXXX")"
 chmod 700 "${WORK_DIR}"
-SOCK_DIR=""
 UID_VAL="$(id -u)"
 LABEL="com.lixiaolai.janus.host.ci.$$"
 LOADED=0
@@ -159,9 +158,6 @@ cleanup_guest() {
   fi
   if [[ "${LOADED}" -eq 1 ]]; then
     launchctl bootout "gui/${UID_VAL}/${LABEL}" >/dev/null 2>&1 || true
-  fi
-  if [[ -n "${SOCK_DIR}" && -d "${SOCK_DIR}" ]]; then
-    rm -rf "${SOCK_DIR}"
   fi
   rm -rf "${WORK_DIR}"
 }
@@ -260,7 +256,7 @@ LAUNCHD_OK=0
 HEALTH_OK=0
 UNGRANTED_OK=0
 MCP_OK=0
-PEER_REJECT_OK=0
+PEER_REJECT_JSON='{"ok":false,"note":"not_run"}'
 ROLLBACK_OK=0
 TCC_LOG_RC=""
 TCC_LOG_TIMED_OUT="false"
@@ -270,9 +266,8 @@ BTM_JSON='{"lines":null,"rc":null,"timed_out":false,"janus_present":false}'
 if [[ "${AQUA_OK}" -eq 1 ]]; then
   SOCK_PATH="${WORK_DIR}/c.sock"
   if [[ ${#SOCK_PATH} -ge 104 ]]; then
-    SOCK_DIR="$(mktemp -d /tmp/jc.XXXXXX)"
-    chmod 700 "${SOCK_DIR}"
-    SOCK_PATH="${SOCK_DIR}/c.sock"
+    echo "error: socket path exceeds 103 bytes (${#SOCK_PATH})" >&2
+    exit 1
   fi
   ALLOWLIST_PATH="${WORK_DIR}/allowlist.json"
   AUDIT_LOG="${WORK_DIR}/audit.log"
@@ -342,7 +337,13 @@ except Exception:
 print(json.dumps(res))
 PY
 )"
-  TCC_JSON="$(python3 - <<'PY'
+  if [[ "${HEALTH_OK}" -eq 1 ]]; then
+    set +e
+    CALL_OUT="$("${CLI_BIN}" call test_window.title --target test_window --socket "${SOCK_PATH}" 2>/dev/null)"
+    CALL_RC=$?
+    set -e
+
+    TCC_JSON="$(python3 - <<'PY'
 import json, subprocess
 res = {"rc": None, "timed_out": False, "prompts": None}
 try:
@@ -367,15 +368,10 @@ except Exception:
 print(json.dumps(res))
 PY
 )"
-  TCC_LOG_RC="$(printf '%s' "${TCC_JSON}" | python3 -c 'import json, sys; v=json.load(sys.stdin)["rc"]; print("" if v is None else v)')"
-  TCC_LOG_TIMED_OUT="$(printf '%s' "${TCC_JSON}" | python3 -c 'import json, sys; print("true" if json.load(sys.stdin)["timed_out"] else "false")')"
-  AUTHREQ_PROMPTS="$(printf '%s' "${TCC_JSON}" | python3 -c 'import json, sys; v=json.load(sys.stdin)["prompts"]; print("" if v is None else v)')"
+    TCC_LOG_RC="$(printf '%s' "${TCC_JSON}" | python3 -c 'import json, sys; v=json.load(sys.stdin)["rc"]; print("" if v is None else v)')"
+    TCC_LOG_TIMED_OUT="$(printf '%s' "${TCC_JSON}" | python3 -c 'import json, sys; print("true" if json.load(sys.stdin)["timed_out"] else "false")')"
+    AUTHREQ_PROMPTS="$(printf '%s' "${TCC_JSON}" | python3 -c 'import json, sys; v=json.load(sys.stdin)["prompts"]; print("" if v is None else v)')"
 
-  if [[ "${HEALTH_OK}" -eq 1 ]]; then
-    set +e
-    CALL_OUT="$("${CLI_BIN}" call test_window.title --target test_window --socket "${SOCK_PATH}" 2>/dev/null)"
-    CALL_RC=$?
-    set -e
     if [[ "${CALL_RC}" -eq 11 ]] && printf '%s' "${CALL_OUT}" | grep -q "PERMISSION_REQUIRED" && [[ "${TCC_LOG_RC}" == "0" ]] && [[ "${AUTHREQ_PROMPTS}" == "0" ]]; then
       UNGRANTED_OK=1
     fi
@@ -406,8 +402,9 @@ PY
 )"
     MCP_OK="${MCP_RES}"
 
-    PEER_RES="$(python3 - "${SOCK_PATH}" <<'PY'
+    PEER_REJECT_JSON="$(python3 - "${SOCK_PATH}" <<'PY'
 import json, socket, struct, sys
+s = None
 try:
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(3.0)
@@ -421,7 +418,7 @@ try:
             break
         hdr += chunk
     if len(hdr) < 4:
-        print(1)
+        print(json.dumps({"ok": False, "note": "short_header"}))
     else:
         n = struct.unpack(">I", hdr)[0]
         body = b""
@@ -430,14 +427,25 @@ try:
             if not chunk:
                 break
             body += chunk
-        err = (json.loads(body.decode("utf-8")).get("error") or {}).get("code")
-        print(1 if err == "PEER_REJECTED" else 0)
-    s.close()
-except Exception:
-    print(1)
+        if len(body) < n:
+            print(json.dumps({"ok": False, "note": "short_body"}))
+        else:
+            parsed = json.loads(body.decode("utf-8"))
+            err = (parsed.get("error") or {}).get("code")
+            if err == "PEER_REJECTED":
+                print(json.dumps({"ok": True, "note": "PEER_REJECTED"}))
+            else:
+                print(json.dumps({"ok": False, "note": f"unexpected_error:{err}"}))
+except Exception as exc:
+    print(json.dumps({"ok": False, "note": f"exception:{type(exc).__name__}"}))
+finally:
+    if s is not None:
+        try:
+            s.close()
+        except Exception:
+            pass
 PY
 )"
-    PEER_REJECT_OK="${PEER_RES}"
   fi
 
   if [[ "${LOADED}" -eq 1 ]]; then
@@ -467,7 +475,7 @@ python3 - \
   "${HEALTH_OK}" \
   "${UNGRANTED_OK}" \
   "${MCP_OK}" \
-  "${PEER_REJECT_OK}" \
+  "${PEER_REJECT_JSON}" \
   "${ROLLBACK_OK}" \
   "${AUTHREQ_PROMPTS}" \
   "${TCC_LOG_RC}" \
@@ -476,12 +484,16 @@ python3 - \
 import json, sys
 (
     os_ver, os_build, kc, cs_ok, agent_raw, aqua_ok, g_ok, g_ver,
-    lc_ok, h_ok, ug_ok, mcp_ok, peer_ok, rb_ok, prompts, tcc_rc, tcc_to, btm_raw
+    lc_ok, h_ok, ug_ok, mcp_ok, peer_raw, rb_ok, prompts, tcc_rc, tcc_to, btm_raw
 ) = sys.argv[1:19]
 try:
     agent_obj = json.loads(agent_raw)
 except Exception:
     agent_obj = {}
+try:
+    peer_obj = json.loads(peer_raw)
+except Exception:
+    peer_obj = {"ok": False, "note": "parse_error"}
 try:
     btm_obj = json.loads(btm_raw)
 except Exception:
@@ -511,7 +523,8 @@ out = {
     "btm_timed_out": bool(btm_obj.get("timed_out")),
     "btm_janus_present": bool(btm_obj.get("janus_present")),
     "mcp_parity_ok": mcp_ok == "1",
-    "peer_rejected_ok": peer_ok == "1",
+    "peer_rejected_ok": peer_obj.get("ok") is True,
+    "peer_note": peer_obj.get("note"),
     "rollback_host_unavailable_ok": rb_ok == "1",
 }
 print(json.dumps(out))

@@ -85,7 +85,17 @@ if xml_stripped.startswith("<?xml") or xml_stripped.startswith("<plist"):
             global pppc_installed, sck_bypass_installed
             if isinstance(node, dict):
                 if node.get("PayloadType") == "com.apple.TCC.configuration-profile-policy":
-                    pppc_installed = True
+                    services = node.get("Services")
+                    if isinstance(services, dict):
+                        for entries in services.values():
+                            if isinstance(entries, list):
+                                for entry in entries:
+                                    if (
+                                        isinstance(entry, dict)
+                                        and entry.get("Identifier") == "com.lixiaolai.janus.host"
+                                        and entry.get("Allowed") is True
+                                    ):
+                                        pppc_installed = True
                 if node.get("forceBypassScreenCaptureAlert") is True:
                     sck_bypass_installed = True
                 for val in node.values():
@@ -106,16 +116,19 @@ if not template_valid:
 elif not os_supports_sck_bypass:
     status = "os_unsupported"
     remediation.append("Upgrade host to macOS 15.1 or newer for forceBypassScreenCaptureAlert support.")
-elif sck_bypass_installed is True:
+elif pppc_installed is True and sck_bypass_installed is True and mdm_enrolled is True:
     status = "compliant"
-elif sck_bypass_installed is False:
+elif pppc_installed is False or sck_bypass_installed is False or mdm_enrolled is False:
     status = "profile_missing"
     if mdm_enrolled is False:
         remediation.append("Enroll host in supervised MDM before deploying the signed mobileconfig profile.")
-    remediation.append("Replace <TEAM_ID>/<UUID-*> placeholders and deploy janus-pppc-sck.mobileconfig via MDM.")
+    if pppc_installed is False:
+        remediation.append("Deploy Accessibility PPPC policy allowing com.lixiaolai.janus.host via MDM.")
+    if sck_bypass_installed is False:
+        remediation.append("Replace <TEAM_ID>/<UUID-*> placeholders and deploy janus-pppc-sck.mobileconfig via MDM.")
 else:
     status = "enrollment_or_profile_unverified"
-    remediation.append("Run with MDM profile inspection access to verify com.apple.TCC.configuration-profile-policy and forceBypassScreenCaptureAlert.")
+    remediation.append("Run with MDM profile inspection access to verify MDM enrollment, com.lixiaolai.janus.host PPPC, and forceBypassScreenCaptureAlert.")
 
 receipt = {
     "template_valid": template_valid,
