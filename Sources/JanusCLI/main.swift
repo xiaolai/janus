@@ -74,6 +74,7 @@ private enum JanusCLI {
                 exit(0)
             }
             do {
+                try StepUpCLI.rejectBareTOTPFlag(in: callArgs, valueFlags: callValueFlags)
                 let outPath = try optionalFlagValue("--out", in: callArgs, operation: op)
                 var params: [String: String] = [:]
                 let flagToParam: [(String, String)] = [
@@ -95,11 +96,19 @@ private enum JanusCLI {
                     ("--key", "key"),
                     ("--modifiers", "modifiers"),
                     ("--text", "text"),
+                    ("--service", "service"),
+                    ("--bundle-id", "bundleId"),
+                    ("--lease", "leaseId"),
+                    ("--scope", "scope"),
+                    ("--duration", "durationSeconds"),
                 ]
                 for (flag, paramKey) in flagToParam {
                     if let val = try optionalFlagValue(flag, in: callArgs, operation: op) {
                         params[paramKey] = val
                     }
+                }
+                if let totpEnv = try optionalFlagValue("--totp-env", in: callArgs, operation: op) {
+                    params["totp"] = try StepUpCLI.readTOTPEnvVar(named: totpEnv)
                 }
                 runRPC(
                     operation: op,
@@ -108,6 +117,9 @@ private enum JanusCLI {
                     expectFDIfCapture: op == JanusOperation.capture,
                     captureOutPath: outPath
                 )
+            } catch let validationErr as CLIValidationError {
+                emitCLIValidationError(operation: op, error: validationErr)
+                exit(validationErr.error.code.cliExitCode)
             } catch let janusErr as JanusError {
                 emitJSONError(operation: op, error: janusErr)
                 exit(janusErr.code.cliExitCode)
@@ -121,6 +133,12 @@ private enum JanusCLI {
 
         case "allowlist":
             runAllowlist(args: rest)
+
+        case "tcc":
+            runTCC(args: rest)
+
+        case "elevate":
+            runElevate(args: rest)
 
         case "doctor":
             if hasHelpFlag(in: rest, valueFlags: doctorValueFlags) {
@@ -355,6 +373,228 @@ private enum JanusCLI {
         }
     }
 
+    private static func runTCC(args: [String]) -> Never {
+        guard let action = args.first else {
+            emitJSONError(
+                operation: "tcc",
+                error: JanusError(code: .invalidRequest, detailCode: "missing_tcc_action")
+            )
+            exit(JanusErrorCode.invalidRequest.cliExitCode)
+        }
+        if action == "-h" || action == "--help" {
+            printTCCUsage()
+            exit(0)
+        }
+        let rest = Array(args.dropFirst())
+        switch action {
+        case "inspect":
+            let op = JanusOperation.tccInspect
+            do {
+                try StepUpCLI.rejectBareTOTPFlag(in: rest, valueFlags: commonRPCValueFlags)
+                if hasHelpFlag(in: rest, valueFlags: commonRPCValueFlags) {
+                    print("Usage: janus tcc inspect [--json] [--socket <path>] [--timeout-ms <ms>] [--attribution-token-env <ENV>] [-h|--help]")
+                    fflush(stdout)
+                    exit(0)
+                }
+                try StepUpCLI.validateKnownFlags(in: rest, valueFlags: commonRPCValueFlags, boolFlags: ["--json"])
+                runRPC(operation: op, args: rest, params: nil)
+            } catch let validationErr as CLIValidationError {
+                emitCLIValidationError(operation: op, error: validationErr)
+                exit(validationErr.error.code.cliExitCode)
+            } catch {
+                emitJSONError(operation: op, error: JanusError(code: .internalError, detailCode: "cli_exception"))
+                exit(JanusErrorCode.internalError.cliExitCode)
+            }
+
+        case "orphans":
+            let op = JanusOperation.tccOrphans
+            do {
+                try StepUpCLI.rejectBareTOTPFlag(in: rest, valueFlags: commonRPCValueFlags)
+                if hasHelpFlag(in: rest, valueFlags: commonRPCValueFlags) {
+                    print("Usage: janus tcc orphans [--json] [--socket <path>] [--timeout-ms <ms>] [--attribution-token-env <ENV>] [-h|--help]")
+                    fflush(stdout)
+                    exit(0)
+                }
+                try StepUpCLI.validateKnownFlags(in: rest, valueFlags: commonRPCValueFlags, boolFlags: ["--json"])
+                runRPC(operation: op, args: rest, params: nil)
+            } catch let validationErr as CLIValidationError {
+                emitCLIValidationError(operation: op, error: validationErr)
+                exit(validationErr.error.code.cliExitCode)
+            } catch {
+                emitJSONError(operation: op, error: JanusError(code: .internalError, detailCode: "cli_exception"))
+                exit(JanusErrorCode.internalError.cliExitCode)
+            }
+
+        case "reset":
+            let op = JanusOperation.tccReset
+            do {
+                try StepUpCLI.rejectBareTOTPFlag(in: rest, valueFlags: tccResetValueFlags)
+                if hasHelpFlag(in: rest, valueFlags: tccResetValueFlags) {
+                    print("Usage: janus tcc reset --service <svc> --bundle-id <id> [--lease <id> | --totp-env <VAR>] [--json] [--socket <path>] [--timeout-ms <ms>] [--attribution-token-env <ENV>] [-h|--help]")
+                    fflush(stdout)
+                    exit(0)
+                }
+                try StepUpCLI.validateKnownFlags(in: rest, valueFlags: tccResetValueFlags, boolFlags: ["--json"])
+                guard let service = try optionalFlagValue("--service", in: rest, operation: op), !service.isEmpty else {
+                    throw JanusError(code: .invalidRequest, detailCode: "missing_tcc_service")
+                }
+                guard let bundleId = try optionalFlagValue("--bundle-id", in: rest, operation: op), !bundleId.isEmpty else {
+                    throw JanusError(code: .invalidRequest, detailCode: "missing_tcc_client")
+                }
+                let leaseId = try optionalFlagValue("--lease", in: rest, operation: op)
+                let totpEnv = try optionalFlagValue("--totp-env", in: rest, operation: op)
+                if leaseId != nil && totpEnv != nil {
+                    throw CLIValidationError(
+                        error: JanusError(code: .invalidRequest, detailCode: "conflicting_step_up_flags"),
+                        message: "Specify either --lease <id> or --totp-env <VAR>, not both."
+                    )
+                }
+                var params: [String: String] = [
+                    "service": service,
+                    "bundleId": bundleId,
+                ]
+                if let leaseId {
+                    guard !leaseId.isEmpty else {
+                        throw JanusError(code: .invalidRequest, detailCode: "invalid_lease_id")
+                    }
+                    params["leaseId"] = leaseId
+                } else if let totpEnv {
+                    params["totp"] = try StepUpCLI.readTOTPEnvVar(named: totpEnv)
+                }
+                runRPC(operation: op, args: rest, params: params)
+            } catch let validationErr as CLIValidationError {
+                emitCLIValidationError(operation: op, error: validationErr)
+                exit(validationErr.error.code.cliExitCode)
+            } catch let janusErr as JanusError {
+                emitJSONError(operation: op, error: janusErr)
+                exit(janusErr.code.cliExitCode)
+            } catch {
+                emitJSONError(operation: op, error: JanusError(code: .internalError, detailCode: "cli_exception"))
+                exit(JanusErrorCode.internalError.cliExitCode)
+            }
+
+        default:
+            emitJSONError(
+                operation: "tcc",
+                error: JanusError(code: .invalidRequest, detailCode: "unknown_tcc_action")
+            )
+            exit(JanusErrorCode.invalidRequest.cliExitCode)
+        }
+    }
+
+    private static func runElevate(args: [String]) -> Never {
+        guard let action = args.first else {
+            emitJSONError(
+                operation: "elevate",
+                error: JanusError(code: .invalidRequest, detailCode: "missing_elevate_action")
+            )
+            exit(JanusErrorCode.invalidRequest.cliExitCode)
+        }
+        if action == "-h" || action == "--help" {
+            printElevateUsage()
+            exit(0)
+        }
+        let rest = Array(args.dropFirst())
+        switch action {
+        case "grant":
+            let op = JanusOperation.elevationGrant
+            do {
+                try StepUpCLI.rejectBareTOTPFlag(in: rest, valueFlags: elevateGrantValueFlags)
+                if hasHelpFlag(in: rest, valueFlags: elevateGrantValueFlags) {
+                    print("Usage: janus elevate grant [--scope tcc.reset] [--duration <60..900>] --totp-env <VAR> [--json] [--socket <path>] [--timeout-ms <ms>] [--attribution-token-env <ENV>] [-h|--help]")
+                    fflush(stdout)
+                    exit(0)
+                }
+                try StepUpCLI.validateKnownFlags(in: rest, valueFlags: elevateGrantValueFlags, boolFlags: ["--json"])
+                guard let totpEnv = try optionalFlagValue("--totp-env", in: rest, operation: op) else {
+                    throw CLIValidationError(
+                        error: JanusError(code: .invalidRequest, detailCode: "missing_totp_env"),
+                        message: "Missing required --totp-env <VAR> flag."
+                    )
+                }
+                let totpCode = try StepUpCLI.readTOTPEnvVar(named: totpEnv)
+                var params: [String: String] = ["totp": totpCode]
+                if let scope = try optionalFlagValue("--scope", in: rest, operation: op) {
+                    guard !scope.isEmpty else {
+                        throw JanusError(code: .invalidRequest, detailCode: "invalid_elevation_scope")
+                    }
+                    params["scope"] = scope
+                } else {
+                    params["scope"] = JanusOperation.tccReset
+                }
+                if let rawDuration = try optionalFlagValue("--duration", in: rest, operation: op) {
+                    let duration = try StepUpCLI.parseElevationDuration(rawDuration)
+                    params["durationSeconds"] = String(duration)
+                }
+                runRPC(operation: op, args: rest, params: params)
+            } catch let validationErr as CLIValidationError {
+                emitCLIValidationError(operation: op, error: validationErr)
+                exit(validationErr.error.code.cliExitCode)
+            } catch let janusErr as JanusError {
+                emitJSONError(operation: op, error: janusErr)
+                exit(janusErr.code.cliExitCode)
+            } catch {
+                emitJSONError(operation: op, error: JanusError(code: .internalError, detailCode: "cli_exception"))
+                exit(JanusErrorCode.internalError.cliExitCode)
+            }
+
+        case "status":
+            let op = JanusOperation.elevationStatus
+            do {
+                try StepUpCLI.rejectBareTOTPFlag(in: rest, valueFlags: commonRPCValueFlags)
+                if hasHelpFlag(in: rest, valueFlags: commonRPCValueFlags) {
+                    print("Usage: janus elevate status [--json] [--socket <path>] [--timeout-ms <ms>] [--attribution-token-env <ENV>] [-h|--help]")
+                    fflush(stdout)
+                    exit(0)
+                }
+                try StepUpCLI.validateKnownFlags(in: rest, valueFlags: commonRPCValueFlags, boolFlags: ["--json"])
+                runRPC(operation: op, args: rest, params: nil)
+            } catch let validationErr as CLIValidationError {
+                emitCLIValidationError(operation: op, error: validationErr)
+                exit(validationErr.error.code.cliExitCode)
+            } catch {
+                emitJSONError(operation: op, error: JanusError(code: .internalError, detailCode: "cli_exception"))
+                exit(JanusErrorCode.internalError.cliExitCode)
+            }
+
+        case "revoke":
+            let op = JanusOperation.elevationRevoke
+            do {
+                try StepUpCLI.rejectBareTOTPFlag(in: rest, valueFlags: elevateRevokeValueFlags)
+                if hasHelpFlag(in: rest, valueFlags: elevateRevokeValueFlags) {
+                    print("Usage: janus elevate revoke [--lease <id>] [--json] [--socket <path>] [--timeout-ms <ms>] [--attribution-token-env <ENV>] [-h|--help]")
+                    fflush(stdout)
+                    exit(0)
+                }
+                try StepUpCLI.validateKnownFlags(in: rest, valueFlags: elevateRevokeValueFlags, boolFlags: ["--json"])
+                var params: [String: String] = [:]
+                if let leaseId = try optionalFlagValue("--lease", in: rest, operation: op) {
+                    guard !leaseId.isEmpty else {
+                        throw JanusError(code: .invalidRequest, detailCode: "invalid_lease_id")
+                    }
+                    params["leaseId"] = leaseId
+                }
+                runRPC(operation: op, args: rest, params: params.isEmpty ? nil : params)
+            } catch let validationErr as CLIValidationError {
+                emitCLIValidationError(operation: op, error: validationErr)
+                exit(validationErr.error.code.cliExitCode)
+            } catch let janusErr as JanusError {
+                emitJSONError(operation: op, error: janusErr)
+                exit(janusErr.code.cliExitCode)
+            } catch {
+                emitJSONError(operation: op, error: JanusError(code: .internalError, detailCode: "cli_exception"))
+                exit(JanusErrorCode.internalError.cliExitCode)
+            }
+
+        default:
+            emitJSONError(
+                operation: "elevate",
+                error: JanusError(code: .invalidRequest, detailCode: "unknown_elevate_action")
+            )
+            exit(JanusErrorCode.invalidRequest.cliExitCode)
+        }
+    }
+
     private static func runDoctor(args: [String]) -> Never {
         let socketPath: String
         let allowlistPath: String
@@ -391,6 +631,11 @@ private enum JanusCLI {
         var hostTargetIds: [String] = []
         var healthObj: Any?
         var hostError: JanusError?
+        var totpEnrolled = false
+        var activeElevationLeases = 0
+        var fullDiskAccessState: String?
+        var fdaHint: String?
+        var elevationObj: [String: Any]?
 
         do {
             let clientResp = try UnixSocketClient.send(
@@ -402,10 +647,24 @@ private enum JanusCLI {
             hostHealthy = clientResp.response.ok
             if case .health(let report) = clientResp.response.payload {
                 hostTargetIds = report.targetIds
+                totpEnrolled = report.totpEnrolled
+                activeElevationLeases = report.activeElevationLeases
+                fullDiskAccessState = report.readiness?.permissions["FullDiskAccess"]
+                if let fdaState = fullDiskAccessState {
+                    if fdaState == "granted" {
+                        fdaHint = "Optional Full Disk Access is granted for read-only TCC inspection ('janus tcc inspect' / 'janus tcc orphans')."
+                    } else {
+                        fdaHint = "Optional Full Disk Access is '\(fdaState)'; grant it in System Settings -> Privacy & Security -> Full Disk Access to enable read-only 'janus tcc inspect' and 'janus tcc orphans'."
+                    }
+                }
                 if let perms = report.readiness?.permissions {
                     for (service, state) in perms.sorted(by: { $0.key < $1.key })
                     where state != "granted" && state != "per_target" {
-                        remediation.append("Permission '\(service)' is '\(state)'. Grant it in System Settings -> Privacy & Security (or JanusHost Settings).")
+                        if service == "FullDiskAccess" {
+                            remediation.append("Optional permission 'FullDiskAccess' is '\(state)'. Grant it in System Settings -> Privacy & Security -> Full Disk Access if using read-only 'janus tcc inspect|orphans'.")
+                        } else {
+                            remediation.append("Permission '\(service)' is '\(state)'. Grant it in System Settings -> Privacy & Security (or JanusHost Settings).")
+                        }
                     }
                 }
             }
@@ -417,6 +676,26 @@ private enum JanusCLI {
             }
             if !hostHealthy {
                 hostError = clientResp.response.error
+            } else {
+                let statusReq = JanusRequest(
+                    operation: JanusOperation.elevationStatus,
+                    deadlineMs: timeoutMs,
+                    attributionToken: attributionToken
+                )
+                if let statusResp = try? UnixSocketClient.send(
+                    request: statusReq,
+                    socketPath: socketPath,
+                    timeoutMs: timeoutMs
+                ),
+                   statusResp.response.ok,
+                   case .elevationStatus(let status) = statusResp.response.payload {
+                    totpEnrolled = status.totpEnrolled
+                    activeElevationLeases = status.activeLeases.count
+                    if let statusData = try? encoder.encode(status),
+                       let statusJSON = try? JSONSerialization.jsonObject(with: statusData) as? [String: Any] {
+                        elevationObj = statusJSON
+                    }
+                }
             }
         } catch let janusErr as JanusError {
             hostError = janusErr
@@ -439,9 +718,20 @@ private enum JanusCLI {
             "socketPresent": socketPresent,
             "socketConnected": hostReachable,
             "targetIds": hostTargetIds,
+            "totpEnrolled": totpEnrolled,
+            "activeElevationLeases": activeElevationLeases,
             "allowlist": allowlistInspection.toJSONObject(),
             "remediation": remediation,
         ]
+        if let fullDiskAccessState {
+            report["fullDiskAccess"] = fullDiskAccessState
+        }
+        if let fdaHint {
+            report["fdaHint"] = fdaHint
+        }
+        if let elevationObj {
+            report["elevationStatus"] = elevationObj
+        }
         if let healthObj {
             report["health"] = healthObj
         }
@@ -475,7 +765,9 @@ private enum JanusCLI {
           capabilities  List statically compiled host capabilities
           call          Invoke a capability operation on an allowlisted target
           allowlist     Initialize, add targets to, or validate a 0600 allowlist
-          doctor        Diagnose host socket, health, and allowlist configuration
+          tcc           Inspect TCC databases, list orphans, or reset a single bundle ID
+          elevate       Manage TOTP step-up elevation leases (grant, status, revoke)
+          doctor        Diagnose host socket, health, FDA/TOTP readiness, and allowlist
 
         Run 'janus <subcommand> --help' for subcommand options.
         """)
@@ -488,7 +780,8 @@ private enum JanusCLI {
 
         Operations:
           test_window.title, ax.tree, windows.list, capture, apple_events.query,
-          workspace.read, workspace.write, workspace.list, workspace.stat, input.send
+          workspace.read, workspace.write, workspace.list, workspace.stat, input.send,
+          tcc.inspect, tcc.orphans, tcc.reset, elevation.grant, elevation.status, elevation.revoke
 
         Options:
           --target <id>                  Allowlisted target ID (discover via 'janus health')
@@ -507,6 +800,12 @@ private enum JanusCLI {
           --key-code <n> | --key <name>  Virtual key code or named key for input.send key
           --modifiers <csv>              Modifiers (command,shift,option,control)
           --text <str>                   Text payload for input.send text
+          --service <svc>                Allowlisted kTCCService* identifier (tcc.reset)
+          --bundle-id <id>               Single-target bundle ID (tcc.reset)
+          --lease <id>                   Elevation lease ID (tcc.reset, elevation.revoke)
+          --scope <scope>                Elevation scope (elevation.grant, default tcc.reset)
+          --duration <60..900>           Elevation duration in seconds (elevation.grant)
+          --totp-env <VAR>               Read 6-digit TOTP code from env var (never --totp)
           --socket <path>                Override host AF_UNIX socket path
           --timeout-ms <ms>              Request deadline in ms (1..5000)
           --attribution-token-env <ENV>  Read optional attribution token from ENV
@@ -525,6 +824,34 @@ private enum JanusCLI {
           check   Verify existence, 0600 mode, non-symlink, and schema validity
 
         Run 'janus allowlist <init|add|check> --help' for action options.
+        """)
+        fflush(stdout)
+    }
+
+    private static func printTCCUsage() {
+        print("""
+        Usage: janus tcc <action> [options]
+
+        Actions:
+          inspect   Read-only inspection of user/system TCC databases (requires FDA)
+          orphans   List orphan, signature_drift, and adhoc_ephemeral TCC entries
+          reset     Reset a single bundle ID for an allowlisted kTCCService*
+
+        Run 'janus tcc <inspect|orphans|reset> --help' for action options.
+        """)
+        fflush(stdout)
+    }
+
+    private static func printElevateUsage() {
+        print("""
+        Usage: janus elevate <action> [options]
+
+        Actions:
+          grant     Grant a scoped elevation lease (60..900s) using --totp-env <VAR>
+          status    Inspect TOTP enrollment, lockout state, and active leases
+          revoke    Revoke a specific --lease <id> or all active elevation leases
+
+        Run 'janus elevate <grant|status|revoke> --help' for action options.
         """)
         fflush(stdout)
     }
@@ -549,6 +876,18 @@ private enum JanusCLI {
         "--socket", "--timeout-ms", "--attribution-token-env",
     ]
 
+    private static let tccResetValueFlags: Set<String> = commonRPCValueFlags.union([
+        "--service", "--bundle-id", "--lease", "--totp-env",
+    ])
+
+    private static let elevateGrantValueFlags: Set<String> = commonRPCValueFlags.union([
+        "--scope", "--duration", "--totp-env",
+    ])
+
+    private static let elevateRevokeValueFlags: Set<String> = commonRPCValueFlags.union([
+        "--lease",
+    ])
+
     private static let doctorValueFlags: Set<String> = [
         "--socket", "--allowlist", "--timeout-ms", "--attribution-token-env",
     ]
@@ -557,7 +896,8 @@ private enum JanusCLI {
         "--target", "--out", "--max-depth", "--max-nodes", "--expected-generation",
         "--query-id", "--path", "--root", "--content-base64", "--action",
         "--x", "--y", "--button", "--delta-x", "--delta-y", "--key-code",
-        "--key", "--modifiers", "--text", "--socket", "--timeout-ms",
+        "--key", "--modifiers", "--text", "--service", "--bundle-id", "--lease",
+        "--scope", "--duration", "--totp-env", "--socket", "--timeout-ms",
         "--attribution-token-env",
     ]
 
@@ -666,6 +1006,19 @@ private enum JanusCLI {
             error: error
         )
         emitResponse(resp)
+    }
+
+    private static func emitCLIValidationError(operation: String, error validationErr: CLIValidationError) {
+        let resp = JanusResponse.failure(
+            requestId: "cli",
+            operation: operation,
+            error: validationErr.error
+        )
+        if let message = validationErr.message, !message.isEmpty {
+            emitResponseWithExtras(resp, extras: ["message": message])
+        } else {
+            emitResponse(resp)
+        }
     }
 
     private static func emitRawJSON(_ obj: [String: Any]) {

@@ -498,3 +498,90 @@ enum AllowlistCLI {
         }
     }
 }
+
+struct CLIValidationError: Error, Sendable {
+    let error: JanusError
+    let message: String?
+
+    init(error: JanusError, message: String? = nil) {
+        self.error = error
+        self.message = message
+    }
+}
+
+enum StepUpCLI {
+    static let bareTOTPMessage = "Refusing bare --totp flag; pass --totp-env <VAR> instead so codes never appear in process arguments or shell history."
+    static let minElevationDurationSeconds = 60
+    static let maxElevationDurationSeconds = 900
+
+    static func rejectBareTOTPFlag(in args: [String], valueFlags: Set<String>) throws {
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            if arg == "--totp" || arg.hasPrefix("--totp=") {
+                throw CLIValidationError(
+                    error: JanusError(code: .invalidRequest, detailCode: "bare_totp_flag_forbidden"),
+                    message: bareTOTPMessage
+                )
+            }
+            if valueFlags.contains(arg) {
+                i += 2
+                continue
+            }
+            i += 1
+        }
+    }
+
+    static func readTOTPEnvVar(
+        named envVarName: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws -> String {
+        guard !envVarName.isEmpty,
+              let raw = environment[envVarName]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            throw CLIValidationError(
+                error: JanusError(code: .invalidRequest, detailCode: "missing_totp_env"),
+                message: "Environment variable specified by --totp-env is missing or empty."
+            )
+        }
+        return raw
+    }
+
+    static func validateKnownFlags(
+        in args: [String],
+        valueFlags: Set<String>,
+        boolFlags: Set<String>
+    ) throws {
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            if valueFlags.contains(arg) {
+                guard i + 1 < args.count else {
+                    throw CLIValidationError(error: JanusError(code: .invalidRequest, detailCode: "missing_flag_value"))
+                }
+                i += 2
+                continue
+            }
+            if boolFlags.contains(arg) {
+                i += 1
+                continue
+            }
+            if arg.hasPrefix("-") {
+                throw CLIValidationError(error: JanusError(code: .invalidRequest, detailCode: "unknown_flag"))
+            }
+            throw CLIValidationError(error: JanusError(code: .invalidRequest, detailCode: "unexpected_argument"))
+        }
+    }
+
+    static func parseElevationDuration(_ raw: String) throws -> Int {
+        guard let parsed = Int(raw),
+              parsed >= minElevationDurationSeconds,
+              parsed <= maxElevationDurationSeconds else {
+            throw CLIValidationError(
+                error: JanusError(code: .invalidRequest, detailCode: "invalid_elevation_duration"),
+                message: "Duration must be an integer between 60 and 900 seconds."
+            )
+        }
+        return parsed
+    }
+}

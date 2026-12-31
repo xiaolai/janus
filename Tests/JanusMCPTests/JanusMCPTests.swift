@@ -240,6 +240,12 @@ final class JanusMCPTests: XCTestCase {
             "workspace.list",
             "workspace.stat",
             "input.send",
+            "tcc.inspect",
+            "tcc.orphans",
+            "tcc.reset",
+            "elevation.grant",
+            "elevation.status",
+            "elevation.revoke",
         ]))
 
         // Verify input.send schema exposes scroll + named key + target discovery guidance.
@@ -257,6 +263,19 @@ final class JanusMCPTests: XCTestCase {
         XCTAssertTrue(targetDesc.contains("health"))
         XCTAssertTrue(targetDesc.contains("targetIds"))
         XCTAssertEqual((byName["input.send"]?["_meta"] as? [String: Any])?["hostOnline"] as? Bool, false)
+
+        // Verify host-scoped Wave 1 tools do not require target and expose exact Wave 1 fields.
+        for hostTool in ["tcc.inspect", "tcc.orphans", "tcc.reset", "elevation.grant", "elevation.status", "elevation.revoke"] {
+            let schema = byName[hostTool]?["inputSchema"] as? [String: Any]
+            let props = schema?["properties"] as? [String: Any]
+            let req = (schema?["required"] as? [String]) ?? []
+            XCTAssertNil(props?["target"], "\(hostTool) must not expose target property")
+            XCTAssertFalse(req.contains("target"), "\(hostTool) must not require target")
+        }
+        let tccResetReq = Set(((byName["tcc.reset"]?["inputSchema"] as? [String: Any])?["required"] as? [String]) ?? [])
+        XCTAssertEqual(tccResetReq, Set(["service", "bundleId"]))
+        let grantReq = Set(((byName["elevation.grant"]?["inputSchema"] as? [String: Any])?["required"] as? [String]) ?? [])
+        XCTAssertEqual(grantReq, Set(["totp"]))
     }
 
     func testMCPCaptureReturnsBase64ImageBlockAndRejectsOversized8MiB() throws {
@@ -817,6 +836,438 @@ final class JanusMCPTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: bigOutPNG))
     }
 
+    func testMCPHostScopedTCCAndElevationParityAndTOTPRedaction() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jmtcc-\(UUID().uuidString.prefix(6))")
+        try FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        chmod(dir.path, 0o700)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let socketPath = dir.appendingPathComponent("t.sock").path
+        let auditPath = dir.appendingPathComponent("audit.log").path
+
+        final class ClockBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var date = Date(timeIntervalSince1970: 1_700_000_000)
+            func now() -> Date { lock.withLock { date } }
+            func advance(_ seconds: TimeInterval) { lock.withLock { date = date.addingTimeInterval(seconds) } }
+        }
+        let clock = ClockBox()
+        let seedStore = InMemoryTOTPSeedStore()
+        let verifier = TOTPVerifier(clock: { clock.now() })
+        let leaseStore = ElevationLeaseStore(clock: { clock.now() })
+
+        let inspectProvider = MCPStubGenericProvider(
+            descriptor: CapabilityDescriptor(name: JanusOperation.tccInspect, requiredService: "FullDiskAccess", readOnly: true, maxDeadlineMs: 5_000)
+        ) { _, _ in
+            .tccInspect(TCCInspectResult(
+                fdaGranted: true,
+                databasesRead: ["user"],
+                skippedDatabases: [],
+                totalEntries: 2,
+                entries: [
+                    TCCEntry(scope: "user", service: "kTCCServiceAccessibility", client: "com.example.Active", clientType: 0, authValue: 2, classification: "active", reason: "ok", resetSupported: true),
+                    TCCEntry(scope: "user", service: "kTCCServiceAccessibility", client: "com.example.Orphan", clientType: 0, authValue: 2, classification: "orphan", reason: "bundle_missing", resetSupported: true),
+                ],
+                counts: ["active": 1, "orphan": 1],
+                readOnly: true
+            ))
+        }
+        let orphansProvider = MCPStubGenericProvider(
+            descriptor: CapabilityDescriptor(name: JanusOperation.tccOrphans, requiredService: "FullDiskAccess", readOnly: true, maxDeadlineMs: 5_000)
+        ) { _, _ in
+            .tccInspect(TCCInspectResult(
+                fdaGranted: true,
+                databasesRead: ["user"],
+                skippedDatabases: [],
+                totalEntries: 1,
+                entries: [
+                    TCCEntry(scope: "user", service: "kTCCServiceAccessibility", client: "com.example.Orphan", clientType: 0, authValue: 2, classification: "orphan", reason: "bundle_missing", resetSupported: true),
+                ],
+                counts: ["orphan": 1],
+                readOnly: true
+            ))
+        }
+        let resetProvider = MCPStubGenericProvider(
+            descriptor: CapabilityDescriptor(name: JanusOperation.tccReset, requiredService: nil, readOnly: false, maxDeadlineMs: 5_000)
+        ) { req, _ in
+            XCTAssertNil(req.params?["totp"])
+            return .tccReset(TCCResetResult(
+                service: req.params?["service"] ?? "",
+                bundleId: req.params?["bundleId"] ?? "",
+                reset: true,
+                method: "tccutil",
+                exitCode: 0
+            ))
+        }
+
+        let runtime = JanusHostRuntime(
+            socketPath: socketPath,
+            allowlist: .empty,
+            auditLog: try AuditLog(path: auditPath),
+            authenticator: MCPTestAuth(),
+            registry: CapabilityRegistry(providers: [inspectProvider, orphansProvider, resetProvider]),
+            sessionProvider: StaticSessionStateProvider(.guiAbsent),
+            totpStore: seedStore,
+            totpVerifier: verifier,
+            leaseStore: leaseStore
+        )
+        try runtime.start()
+        defer { runtime.stop() }
+
+        let mcpBinary = try locateBinary(named: "janus-mcp")
+
+        // 1. Online tools/list + local MCP validation before TOTP enrollment
+        let enrolled = try runtime.enrollTOTP()
+        let secret = try TOTPEngine.base32Decode(enrolled.secretBase32)
+        let badTOTP = "000000"
+        let validTOTP1 = TOTPEngine.code(secret: secret, forDate: clock.now())
+        let badCandidate = (badTOTP == validTOTP1) ? "111111" : badTOTP
+
+        let preLines = try runMCPSession(
+            binaryURL: mcpBinary,
+            socketPath: socketPath,
+            requests: [
+                #"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+                #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"elevation.grant","arguments":{}}}"#,
+                #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"elevation.grant","arguments":{"totp":""}}}"#,
+                #"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"elevation.grant","arguments":{"totp":true}}}"#,
+                #"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"tcc.reset","arguments":{"service":"kTCCServiceAccessibility"}}}"#,
+                #"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"tcc.reset","arguments":{"service":"kTCCServiceAccessibility","bundleId":"com.example.Orphan","leaseId":"lease-1","totp":"123456"}}}"#,
+                "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"elevation.grant\",\"arguments\":{\"totp\":\"\(badCandidate)\"}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"elevation.grant\",\"arguments\":{\"scope\":\"tcc.reset\",\"durationSeconds\":180,\"totp\":\"\(validTOTP1)\"}}}",
+                #"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"elevation.status","arguments":{}}}"#,
+                #"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"tcc.inspect","arguments":{}}}"#,
+                #"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"tcc.orphans","arguments":{}}}"#,
+            ]
+        )
+        XCTAssertEqual(preLines.count, 11)
+
+        // Check online tools/list includes all 6 host-scoped tools with hostOnline: true and no target requirement
+        let listTools = ((preLines[0]["result"] as? [String: Any])?["tools"] as? [[String: Any]]) ?? []
+        let listByName = Dictionary(uniqueKeysWithValues: listTools.compactMap { tool -> (String, [String: Any])? in
+            guard let name = tool["name"] as? String else { return nil }
+            return (name, tool)
+        })
+        for op in ["tcc.inspect", "tcc.orphans", "tcc.reset", "elevation.grant", "elevation.status", "elevation.revoke"] {
+            XCTAssertNotNil(listByName[op], "Missing \(op) in tools/list")
+            let schema = listByName[op]?["inputSchema"] as? [String: Any]
+            let req = (schema?["required"] as? [String]) ?? []
+            XCTAssertFalse(req.contains("target"))
+        }
+
+        // Validation errors return -32602 and never echo TOTP values
+        for idx in 1...5 {
+            XCTAssertEqual((preLines[idx]["error"] as? [String: Any])?["code"] as? Int, -32602)
+            let rawErrText = String(data: try JSONSerialization.data(withJSONObject: preLines[idx]), encoding: .utf8) ?? ""
+            XCTAssertFalse(rawErrText.contains("123456"))
+        }
+
+        // Bad TOTP -> POLICY_DENIED and zero echo of badCandidate
+        let badGrantRes = preLines[6]["result"] as? [String: Any]
+        XCTAssertEqual(badGrantRes?["isError"] as? Bool, true)
+        let badGrantStr = String(data: try JSONSerialization.data(withJSONObject: preLines[6]), encoding: .utf8) ?? ""
+        XCTAssertFalse(badGrantStr.contains(badCandidate))
+
+        // Valid TOTP -> granted lease
+        let grantRes = preLines[7]["result"] as? [String: Any]
+        XCTAssertEqual(grantRes?["isError"] as? Bool, false)
+        let grantStruct = grantRes?["structuredContent"] as? [String: Any]
+        let grantPayloadVal = (grantStruct?["payload"] as? [String: Any])?["value"] as? [String: Any]
+        let leaseObj = grantPayloadVal?["lease"] as? [String: Any]
+        let leaseId = try XCTUnwrap(leaseObj?["leaseId"] as? String)
+        let grantStr = String(data: try JSONSerialization.data(withJSONObject: preLines[7]), encoding: .utf8) ?? ""
+        XCTAssertFalse(grantStr.contains(validTOTP1))
+
+        // elevation.status, tcc.inspect, tcc.orphans succeed
+        let statusVal = (((preLines[8]["result"] as? [String: Any])?["structuredContent"] as? [String: Any])?["payload"] as? [String: Any])?["value"] as? [String: Any]
+        XCTAssertEqual(statusVal?["totpEnrolled"] as? Bool, true)
+        XCTAssertEqual((statusVal?["activeLeases"] as? [[String: Any]])?.count, 1)
+        XCTAssertEqual((preLines[9]["result"] as? [String: Any])?["isError"] as? Bool, false)
+        XCTAssertEqual((preLines[10]["result"] as? [String: Any])?["isError"] as? Bool, false)
+
+        // 2. tcc.reset with leaseId, elevation.revoke, and verify revoked lease fails closed
+        let postLines = try runMCPSession(
+            binaryURL: mcpBinary,
+            socketPath: socketPath,
+            requests: [
+                "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"tcc.reset\",\"arguments\":{\"service\":\"kTCCServiceAccessibility\",\"bundleId\":\"com.example.Orphan\",\"leaseId\":\"\(leaseId)\"}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"elevation.revoke\",\"arguments\":{\"leaseId\":\"\(leaseId)\"}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"tcc.reset\",\"arguments\":{\"service\":\"kTCCServiceAccessibility\",\"bundleId\":\"com.example.Orphan\",\"leaseId\":\"\(leaseId)\"}}}",
+            ]
+        )
+        XCTAssertEqual(postLines.count, 3)
+        let resetRes = postLines[0]["result"] as? [String: Any]
+        XCTAssertEqual(resetRes?["isError"] as? Bool, false)
+        let resetVal = ((resetRes?["structuredContent"] as? [String: Any])?["payload"] as? [String: Any])?["value"] as? [String: Any]
+        XCTAssertEqual(resetVal?["usedLeaseId"] as? String, leaseId)
+        XCTAssertEqual(resetVal?["reset"] as? Bool, true)
+
+        let revokeVal = (((postLines[1]["result"] as? [String: Any])?["structuredContent"] as? [String: Any])?["payload"] as? [String: Any])?["value"] as? [String: Any]
+        XCTAssertEqual(revokeVal?["revokedCount"] as? Int, 1)
+        XCTAssertEqual(revokeVal?["activeLeaseCount"] as? Int, 0)
+
+        let afterRevokeRes = postLines[2]["result"] as? [String: Any]
+        XCTAssertEqual(afterRevokeRes?["isError"] as? Bool, true)
+
+        // Audit log must never contain TOTP secrets or codes
+        let auditText = try String(contentsOfFile: auditPath, encoding: .utf8)
+        XCTAssertFalse(auditText.contains(validTOTP1))
+        XCTAssertFalse(auditText.contains(badCandidate))
+        XCTAssertFalse(auditText.contains(enrolled.secretBase32))
+    }
+
+    func testCLITCCAndElevateSubcommandsDoctorAndHelp() throws {
+        let cliBinary = try locateBinary(named: "janus")
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jcli2-\(UUID().uuidString.prefix(6))")
+        try FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        chmod(dir.path, 0o700)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. Help outputs include new subcommands and flags
+        let topHelp = try runCLI(binaryURL: cliBinary, arguments: ["--help"])
+        XCTAssertEqual(topHelp.status, 0)
+        XCTAssertTrue(topHelp.stdout.contains("tcc"))
+        XCTAssertTrue(topHelp.stdout.contains("elevate"))
+
+        for helpArgs in [
+            ["tcc", "--help"],
+            ["tcc", "inspect", "--help"],
+            ["tcc", "orphans", "-h"],
+            ["tcc", "reset", "--help"],
+            ["elevate", "--help"],
+            ["elevate", "grant", "--help"],
+            ["elevate", "status", "-h"],
+            ["elevate", "revoke", "--help"],
+        ] {
+            let res = try runCLI(binaryURL: cliBinary, arguments: helpArgs)
+            XCTAssertEqual(res.status, 0, "Expected exit 0 for \(helpArgs)")
+            XCTAssertTrue(res.stdout.contains("Usage:"), "Missing Usage for \(helpArgs)")
+        }
+
+        // 2. Reject bare --totp / --totp= flag without echoing the secret code
+        let secretLeakProbe = "998877"
+        for badArgs in [
+            ["tcc", "reset", "--service", "kTCCServiceAccessibility", "--bundle-id", "com.example.App", "--totp", secretLeakProbe],
+            ["elevate", "grant", "--totp", secretLeakProbe],
+            ["elevate", "grant", "--totp=\(secretLeakProbe)"],
+            ["tcc", "inspect", "--totp", secretLeakProbe],
+            ["call", "tcc.reset", "--service", "kTCCServiceAccessibility", "--bundle-id", "com.example.App", "--totp", secretLeakProbe],
+        ] {
+            let res = try runCLI(binaryURL: cliBinary, arguments: badArgs)
+            XCTAssertEqual(res.status, JanusErrorCode.invalidRequest.cliExitCode, "Expected exit 2 for \(badArgs)")
+            XCTAssertFalse(res.stdout.contains(secretLeakProbe), "Bare TOTP value leaked to stdout!")
+            XCTAssertFalse(res.stderr.contains(secretLeakProbe), "Bare TOTP value leaked to stderr!")
+            let json = try parseJSONObject(res.stdout)
+            XCTAssertEqual(json["ok"] as? Bool, false)
+            XCTAssertEqual((json["error"] as? [String: Any])?["detailCode"] as? String, "bare_totp_flag_forbidden")
+            let msg = (json["message"] as? String) ?? ""
+            XCTAssertTrue(msg.contains("--totp-env"))
+        }
+
+        // 3. Reject missing --totp-env, invalid --duration, conflicting --lease + --totp-env
+        let missingEnvRes = try runCLI(binaryURL: cliBinary, arguments: ["elevate", "grant"])
+        XCTAssertEqual(missingEnvRes.status, JanusErrorCode.invalidRequest.cliExitCode)
+        XCTAssertEqual((try parseJSONObject(missingEnvRes.stdout)["error"] as? [String: Any])?["detailCode"] as? String, "missing_totp_env")
+
+        let emptyEnvRes = try runCLI(binaryURL: cliBinary, arguments: ["elevate", "grant", "--totp-env", "JANUS_UNSET_TOTP_VAR"])
+        XCTAssertEqual(emptyEnvRes.status, JanusErrorCode.invalidRequest.cliExitCode)
+        XCTAssertEqual((try parseJSONObject(emptyEnvRes.stdout)["error"] as? [String: Any])?["detailCode"] as? String, "missing_totp_env")
+
+        let badDurRes = try runCLI(
+            binaryURL: cliBinary,
+            arguments: ["elevate", "grant", "--duration", "30", "--totp-env", "JANUS_CLI_TOTP"],
+            environment: ["JANUS_CLI_TOTP": "123456"]
+        )
+        XCTAssertEqual(badDurRes.status, JanusErrorCode.invalidRequest.cliExitCode)
+        XCTAssertEqual((try parseJSONObject(badDurRes.stdout)["error"] as? [String: Any])?["detailCode"] as? String, "invalid_elevation_duration")
+
+        let conflictRes = try runCLI(
+            binaryURL: cliBinary,
+            arguments: ["tcc", "reset", "--service", "kTCCServiceAccessibility", "--bundle-id", "com.example.App", "--lease", "lease-1", "--totp-env", "JANUS_CLI_TOTP"],
+            environment: ["JANUS_CLI_TOTP": "123456"]
+        )
+        XCTAssertEqual(conflictRes.status, JanusErrorCode.invalidRequest.cliExitCode)
+        XCTAssertEqual((try parseJSONObject(conflictRes.stdout)["error"] as? [String: Any])?["detailCode"] as? String, "conflicting_step_up_flags")
+
+        // 4. Live runtime CLI parity: doctor, tcc inspect/orphans/reset, elevate grant/status/revoke
+        let allowlistPath = dir.appendingPathComponent("allowlist.json").path
+        XCTAssertEqual(try runCLI(binaryURL: cliBinary, arguments: ["allowlist", "init", "--path", allowlistPath]).status, 0)
+
+        let socketPath = dir.appendingPathComponent("cli2.sock").path
+        let auditPath = dir.appendingPathComponent("audit.log").path
+
+        final class CLIClockBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var date = Date(timeIntervalSince1970: 1_700_000_000)
+            func now() -> Date { lock.withLock { date } }
+            func advance(_ seconds: TimeInterval) { lock.withLock { date = date.addingTimeInterval(seconds) } }
+        }
+        let clock = CLIClockBox()
+        let seedStore = InMemoryTOTPSeedStore()
+        let verifier = TOTPVerifier(clock: { clock.now() })
+        let leaseStore = ElevationLeaseStore(clock: { clock.now() })
+
+        final class FDAFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            var state: TCCState = .required
+            func get() -> TCCState { lock.withLock { state } }
+            func set(_ s: TCCState) { lock.withLock { state = s } }
+        }
+        let fdaFlag = FDAFlag()
+
+        final class CLIStubTCCProvider: CapabilityProvider {
+            let descriptor: CapabilityDescriptor
+            let fdaFlag: FDAFlag
+            let handler: @Sendable (JanusRequest) -> JanusPayload
+            var requiresAquaSession: Bool { false }
+            init(descriptor: CapabilityDescriptor, fdaFlag: FDAFlag, handler: @escaping @Sendable (JanusRequest) -> JanusPayload) {
+                self.descriptor = descriptor
+                self.fdaFlag = fdaFlag
+                self.handler = handler
+            }
+            func preflight() -> CapabilityPreflight {
+                if descriptor.requiredService == "FullDiskAccess" {
+                    return CapabilityPreflight(state: fdaFlag.get(), service: "FullDiskAccess")
+                }
+                return .granted
+            }
+            func execute(request: JanusRequest, target: AllowlistTarget, deadline: DispatchTime) throws -> CapabilityExecutionResult {
+                CapabilityExecutionResult(payload: handler(request))
+            }
+        }
+
+        let inspectP = CLIStubTCCProvider(
+            descriptor: CapabilityDescriptor(name: JanusOperation.tccInspect, requiredService: "FullDiskAccess", readOnly: true, maxDeadlineMs: 5_000),
+            fdaFlag: fdaFlag
+        ) { _ in
+            .tccInspect(TCCInspectResult(fdaGranted: true, databasesRead: ["user"], totalEntries: 1, entries: [], counts: ["active": 1]))
+        }
+        let orphansP = CLIStubTCCProvider(
+            descriptor: CapabilityDescriptor(name: JanusOperation.tccOrphans, requiredService: "FullDiskAccess", readOnly: true, maxDeadlineMs: 5_000),
+            fdaFlag: fdaFlag
+        ) { _ in
+            .tccInspect(TCCInspectResult(fdaGranted: true, databasesRead: ["user"], totalEntries: 0, entries: [], counts: [:]))
+        }
+        let resetP = CLIStubTCCProvider(
+            descriptor: CapabilityDescriptor(name: JanusOperation.tccReset, requiredService: nil, readOnly: false, maxDeadlineMs: 5_000),
+            fdaFlag: fdaFlag
+        ) { req in
+            .tccReset(TCCResetResult(
+                service: req.params?["service"] ?? "",
+                bundleId: req.params?["bundleId"] ?? "",
+                reset: true,
+                method: "tccutil",
+                exitCode: 0
+            ))
+        }
+
+        let runtime = JanusHostRuntime(
+            socketPath: socketPath,
+            allowlist: try AllowlistLoader.load(from: allowlistPath),
+            auditLog: try AuditLog(path: auditPath),
+            authenticator: MCPTestAuth(),
+            registry: CapabilityRegistry(providers: [inspectP, orphansP, resetP]),
+            sessionProvider: StaticSessionStateProvider(.guiAbsent),
+            totpStore: seedStore,
+            totpVerifier: verifier,
+            leaseStore: leaseStore
+        )
+        try runtime.start()
+        defer { runtime.stop() }
+
+        // Doctor before enrollment & FDA required -> still ok:true, reports totpEnrolled:false, fdaHint
+        let doc1 = try runCLI(binaryURL: cliBinary, arguments: ["doctor", "--socket", socketPath, "--allowlist", allowlistPath, "--json"])
+        XCTAssertEqual(doc1.status, 0, doc1.stdout)
+        let doc1JSON = try parseJSONObject(doc1.stdout)
+        XCTAssertEqual(doc1JSON["totpEnrolled"] as? Bool, false)
+        XCTAssertEqual(doc1JSON["activeElevationLeases"] as? Int, 0)
+        XCTAssertEqual(doc1JSON["fullDiskAccess"] as? String, "required")
+        XCTAssertTrue(((doc1JSON["fdaHint"] as? String) ?? "").contains("Full Disk Access"))
+
+        // Enroll TOTP and grant lease via CLI --totp-env
+        let enrolled = try runtime.enrollTOTP()
+        let secret = try TOTPEngine.base32Decode(enrolled.secretBase32)
+        let totp1 = TOTPEngine.code(secret: secret, forDate: clock.now())
+
+        let grantCLI = try runCLI(
+            binaryURL: cliBinary,
+            arguments: ["elevate", "grant", "--socket", socketPath, "--scope", "tcc.reset", "--duration", "120", "--totp-env", "JANUS_CLI_TOTP", "--json"],
+            environment: ["JANUS_CLI_TOTP": totp1]
+        )
+        XCTAssertEqual(grantCLI.status, 0, grantCLI.stdout)
+        let grantCLIJSON = try parseJSONObject(grantCLI.stdout)
+        let leaseId = try XCTUnwrap((((grantCLIJSON["payload"] as? [String: Any])?["value"] as? [String: Any])?["lease"] as? [String: Any])?["leaseId"] as? String)
+
+        // Elevate status
+        let statusCLI = try runCLI(binaryURL: cliBinary, arguments: ["elevate", "status", "--socket", socketPath, "--json"])
+        XCTAssertEqual(statusCLI.status, 0)
+        let statusVal = ((try parseJSONObject(statusCLI.stdout)["payload"] as? [String: Any])?["value"] as? [String: Any])
+        XCTAssertEqual(statusVal?["totpEnrolled"] as? Bool, true)
+        XCTAssertEqual((statusVal?["activeLeases"] as? [[String: Any]])?.count, 1)
+
+        // Grant FDA and run doctor + tcc inspect + tcc orphans
+        fdaFlag.set(.granted)
+        let doc2 = try runCLI(binaryURL: cliBinary, arguments: ["doctor", "--socket", socketPath, "--allowlist", allowlistPath])
+        XCTAssertEqual(doc2.status, 0)
+        let doc2JSON = try parseJSONObject(doc2.stdout)
+        XCTAssertEqual(doc2JSON["totpEnrolled"] as? Bool, true)
+        XCTAssertEqual(doc2JSON["activeElevationLeases"] as? Int, 1)
+        XCTAssertEqual(doc2JSON["fullDiskAccess"] as? String, "granted")
+
+        let inspectCLI = try runCLI(binaryURL: cliBinary, arguments: ["tcc", "inspect", "--socket", socketPath, "--json"])
+        XCTAssertEqual(inspectCLI.status, 0)
+        XCTAssertEqual(try parseJSONObject(inspectCLI.stdout)["ok"] as? Bool, true)
+
+        let orphansCLI = try runCLI(binaryURL: cliBinary, arguments: ["tcc", "orphans", "--socket", socketPath, "--json"])
+        XCTAssertEqual(orphansCLI.status, 0)
+        XCTAssertEqual(try parseJSONObject(orphansCLI.stdout)["ok"] as? Bool, true)
+
+        // tcc reset via --lease
+        let resetLeaseCLI = try runCLI(binaryURL: cliBinary, arguments: [
+            "tcc", "reset", "--socket", socketPath, "--service", "kTCCServiceAccessibility", "--bundle-id", "com.example.Orphan", "--lease", leaseId, "--json",
+        ])
+        XCTAssertEqual(resetLeaseCLI.status, 0, resetLeaseCLI.stdout)
+        let resetLeaseVal = ((try parseJSONObject(resetLeaseCLI.stdout)["payload"] as? [String: Any])?["value"] as? [String: Any])
+        XCTAssertEqual(resetLeaseVal?["usedLeaseId"] as? String, leaseId)
+        XCTAssertEqual(resetLeaseVal?["reset"] as? Bool, true)
+
+        // elevate revoke --lease <id>
+        let revokeCLI = try runCLI(binaryURL: cliBinary, arguments: ["elevate", "revoke", "--socket", socketPath, "--lease", leaseId, "--json"])
+        XCTAssertEqual(revokeCLI.status, 0)
+        let revokeVal = ((try parseJSONObject(revokeCLI.stdout)["payload"] as? [String: Any])?["value"] as? [String: Any])
+        XCTAssertEqual(revokeVal?["revokedCount"] as? Int, 1)
+        XCTAssertEqual(revokeVal?["activeLeaseCount"] as? Int, 0)
+
+        // tcc reset directly via --totp-env (new 30s time step)
+        clock.advance(30)
+        let totp2 = TOTPEngine.code(secret: secret, forDate: clock.now())
+        let resetTOTPCLI = try runCLI(
+            binaryURL: cliBinary,
+            arguments: [
+                "tcc", "reset", "--socket", socketPath, "--service", "kTCCServiceAccessibility", "--bundle-id", "com.example.Orphan", "--totp-env", "JANUS_CLI_TOTP2", "--json",
+            ],
+            environment: ["JANUS_CLI_TOTP2": totp2]
+        )
+        XCTAssertEqual(resetTOTPCLI.status, 0, resetTOTPCLI.stdout)
+        XCTAssertEqual(try parseJSONObject(resetTOTPCLI.stdout)["ok"] as? Bool, true)
+
+        // Audit log must never contain raw TOTP codes or secret
+        let auditText = try String(contentsOfFile: auditPath, encoding: .utf8)
+        XCTAssertFalse(auditText.contains(totp1))
+        XCTAssertFalse(auditText.contains(totp2))
+        XCTAssertFalse(auditText.contains(enrolled.secretBase32))
+    }
+
     private func locateBinary(named name: String) throws -> URL {
         // SwiftPM places built executables alongside the `.xctest` bundle.
         let bundleURL = Bundle(for: type(of: self)).bundleURL
@@ -835,10 +1286,21 @@ final class JanusMCPTests: XCTestCase {
         throw NSError(domain: "JanusMCPTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "\(name) binary not found"])
     }
 
-    private func runCLI(binaryURL: URL, arguments: [String]) throws -> (status: Int32, stdout: String, stderr: String) {
+    private func runCLI(
+        binaryURL: URL,
+        arguments: [String],
+        environment: [String: String]? = nil
+    ) throws -> (status: Int32, stdout: String, stderr: String) {
         let proc = Process()
         proc.executableURL = binaryURL
         proc.arguments = arguments
+        if let environment {
+            var merged = ProcessInfo.processInfo.environment
+            for (k, v) in environment {
+                merged[k] = v
+            }
+            proc.environment = merged
+        }
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
         proc.standardInput = Pipe()
