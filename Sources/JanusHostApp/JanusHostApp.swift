@@ -128,6 +128,7 @@ private struct MenuBarLabelView: View {
                 guard openSettingsOnLaunch, !didHandleLaunchOpen else { return }
                 didHandleLaunchOpen = true
                 openWindow(id: "janus-host-status")
+                NSApplication.shared.activate()
             }
     }
 }
@@ -151,6 +152,7 @@ private struct MenuBarContentView: View {
             Button("Open Status & Settings…") {
                 uiModel.refresh()
                 openWindow(id: "janus-host-status")
+                NSApplication.shared.activate()
             }
             .keyboardShortcut(",", modifiers: .command)
 

@@ -6,7 +6,7 @@ import Foundation
 enum JanusHostTokens {
     // MARK: - Window & Sheet Dimensions
     static let windowDefaultWidth: CGFloat = 860
-    static let windowDefaultHeight: CGFloat = 760
+    static let windowDefaultHeight: CGFloat = 820
     static let windowMinWidth: CGFloat = 700
     static let windowMinHeight: CGFloat = 560
 
