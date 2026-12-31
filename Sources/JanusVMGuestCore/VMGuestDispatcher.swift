@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import CoreGraphics
 import CryptoKit
@@ -118,15 +119,18 @@ public final class LiveVMGuestBackend: VMGuestBackend, @unchecked Sendable {
         do {
             let proc = try TargetProcessResolver.resolve(target: target, tracker: tracker)
             recordObserved(bundleId)
+            let isFrontmost = NSRunningApplication(processIdentifier: proc.pid)?.isActive ?? false
             var response: [String: Any] = [
                 "ok": true,
                 "protocolVersion": VMGuestDispatcher.protocolVersion,
-                "bundleId": proc.bundleIdentifier,
+                "bundleIdentifier": proc.bundleIdentifier,
                 "pid": proc.pid,
-                "executablePath": proc.executablePath,
-                "sha256": proc.binarySHA256,
                 "launchGeneration": proc.launchGeneration,
-                "launchGenerationId": String(proc.launchGenerationID),
+                "executablePath": proc.executablePath,
+                "binarySHA256": proc.binarySHA256,
+                "isFrontmost": isFrontmost,
+                "hasActiveSheet": false,
+                "matchingPIDs": [proc.pid],
             ]
             if let expectedPID {
                 let matched = proc.pid == expectedPID
@@ -153,22 +157,39 @@ public final class LiveVMGuestBackend: VMGuestBackend, @unchecked Sendable {
             }
             return response
         } catch let capErr as CapabilityError {
-            return [
-                "ok": false,
-                "protocolVersion": VMGuestDispatcher.protocolVersion,
-                "bundleId": bundleId,
-                "errorCode": capErr.error.code.rawValue,
-                "detail": capErr.error.detailCode ?? "resolve_failed",
-            ]
+            return Self.identityFailure(
+                bundleIdentifier: bundleId,
+                errorCode: capErr.error.code.rawValue,
+                detail: capErr.error.detailCode ?? "resolve_failed"
+            )
         } catch {
-            return [
-                "ok": false,
-                "protocolVersion": VMGuestDispatcher.protocolVersion,
-                "bundleId": bundleId,
-                "errorCode": JanusErrorCode.internalError.rawValue,
-                "detail": "identity_exception",
-            ]
+            return Self.identityFailure(
+                bundleIdentifier: bundleId,
+                errorCode: JanusErrorCode.internalError.rawValue,
+                detail: "identity_exception"
+            )
         }
+    }
+
+    private static func identityFailure(
+        bundleIdentifier: String,
+        errorCode: String,
+        detail: String
+    ) -> [String: Any] {
+        [
+            "ok": false,
+            "errorCode": errorCode,
+            "detail": detail,
+            "protocolVersion": VMGuestDispatcher.protocolVersion,
+            "bundleIdentifier": bundleIdentifier,
+            "pid": Int32(0),
+            "launchGeneration": "",
+            "executablePath": "",
+            "binarySHA256": "",
+            "isFrontmost": false,
+            "hasActiveSheet": false,
+            "matchingPIDs": [Int32](),
+        ]
     }
 
     public func axTree(
@@ -508,18 +529,7 @@ public final class VMGuestDispatcher: @unchecked Sendable {
             }
             switch backend.axTree(bundleId: bid, maxDepth: maxDepth, maxNodes: maxNodes) {
             case .success(let output):
-                guard let encoded = try? JSONEncoder().encode(output.tree),
-                      let treeObj = try? JSONSerialization.jsonObject(with: encoded, options: []) else {
-                    return (
-                        Self.jsonRPCError(
-                            id: reqId,
-                            code: -32002,
-                            message: "Failed encoding AX tree.",
-                            errorCode: "GUEST_ERROR"
-                        ),
-                        false
-                    )
-                }
+                let treeObj = Self.protocolV3AXNodeObject(from: output.tree)
                 return (
                     Self.jsonRPCResult(id: reqId, result: [
                         "ok": true,
@@ -612,6 +622,27 @@ public final class VMGuestDispatcher: @unchecked Sendable {
             requestsServed += 1
             return requestsServed
         }
+    }
+
+    public static func protocolV3AXNodeObject(from node: AXTreeNode) -> [String: Any] {
+        var obj: [String: Any] = [
+            "automationId": node.identifier,
+            "name": node.title,
+            "controlType": node.role,
+            "bounds": [
+                "x": node.bounds.x,
+                "y": node.bounds.y,
+                "width": node.bounds.width,
+                "height": node.bounds.height,
+            ],
+            "isEnabled": node.isEnabled,
+            "hasKeyboardFocus": node.hasKeyboardFocus,
+            "children": node.children.map(protocolV3AXNodeObject(from:)),
+        ]
+        if let toggleState = node.toggleState {
+            obj["toggleState"] = toggleState
+        }
+        return obj
     }
 
     public static func jsonRPCResult(id: Any, result: [String: Any]) -> Data {

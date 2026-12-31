@@ -31,11 +31,14 @@ private final class MockVMGuestBackend: VMGuestBackend, @unchecked Sendable {
         return [
             "ok": true,
             "protocolVersion": 3,
-            "bundleId": bundleId,
-            "pid": 4242,
-            "executablePath": "/Applications/Fixture.app/Contents/MacOS/Fixture",
-            "sha256": expectedSHA256 ?? "deadbeef",
+            "bundleIdentifier": bundleId,
+            "pid": Int32(4242),
             "launchGeneration": "4242-1000",
+            "executablePath": "/Applications/Fixture.app/Contents/MacOS/Fixture",
+            "binarySHA256": expectedSHA256 ?? "deadbeef",
+            "isFrontmost": true,
+            "hasActiveSheet": false,
+            "matchingPIDs": [Int32(4242)],
         ]
     }
 
@@ -44,13 +47,23 @@ private final class MockVMGuestBackend: VMGuestBackend, @unchecked Sendable {
             lastAXDepth = maxDepth
             lastAXNodes = maxNodes
         }
+        let child = AXTreeNode(
+            identifier: "toggle.sample",
+            title: "Sample Toggle",
+            role: "AXCheckBox",
+            bounds: AXBounds(x: 16, y: 24, width: 120, height: 22),
+            isEnabled: true,
+            hasKeyboardFocus: false,
+            toggleState: "on"
+        )
         let tree = AXTreeNode(
             identifier: "win.main",
             title: "Mock Window",
             role: "AXWindow",
             bounds: AXBounds(x: 0, y: 0, width: 640, height: 480),
             isEnabled: true,
-            hasKeyboardFocus: true
+            hasKeyboardFocus: true,
+            children: [child]
         )
         return .success(VMGuestAXTreeOutput(pid: 4242, tree: tree))
     }
@@ -135,7 +148,7 @@ final class JanusVMGuestContractTests: XCTestCase {
         XCTAssertEqual(idErr["code"] as? Int, -32602)
         XCTAssertEqual(idErr["errorCode"] as? String, "INVALID_REQUEST")
 
-        // identity with bundleId
+        // identity with bundleId — assert exact Protocol v3 GuestIdentityJSON keys
         let idOut = dispatcher.dispatch(line: try encodeLine([
             "jsonrpc": "2.0",
             "id": 11,
@@ -144,10 +157,44 @@ final class JanusVMGuestContractTests: XCTestCase {
         ]))
         let idRes = try XCTUnwrap((try decodeJSON(idOut.response))["result"] as? [String: Any])
         XCTAssertEqual(idRes["ok"] as? Bool, true)
+        XCTAssertEqual(idRes["protocolVersion"] as? Int, 3)
+        XCTAssertEqual(idRes["bundleIdentifier"] as? String, "com.lixiaolai.janus.test-target")
         XCTAssertEqual(idRes["pid"] as? Int, 4242)
+        XCTAssertEqual(idRes["launchGeneration"] as? String, "4242-1000")
+        XCTAssertEqual(idRes["executablePath"] as? String, "/Applications/Fixture.app/Contents/MacOS/Fixture")
+        XCTAssertEqual(idRes["binarySHA256"] as? String, "deadbeef")
+        XCTAssertEqual(idRes["isFrontmost"] as? Bool, true)
+        XCTAssertEqual(idRes["hasActiveSheet"] as? Bool, false)
+        XCTAssertEqual(idRes["matchingPIDs"] as? [Int], [4242])
         XCTAssertEqual(backend.lastIdentityBundle, "com.lixiaolai.janus.test-target")
 
-        // ax-tree clamps depth into 1...16 and nodes into 1...128
+        // Strict Codable decode mirroring Faber Protocol v3 GuestIdentityEnvelope
+        struct GuestIdentityEnvelope: Decodable {
+            let ok: Bool
+            let errorCode: String?
+            let detail: String?
+            let protocolVersion: Int
+            let bundleIdentifier: String
+            let pid: Int32
+            let launchGeneration: String
+            let executablePath: String
+            let binarySHA256: String
+            let isFrontmost: Bool
+            let foregroundWindowTitle: String?
+            let foregroundWindowOwnerPID: Int32?
+            let foregroundWindowID: Int?
+            let hasActiveSheet: Bool
+            let sheetTitle: String?
+            let sheetOwnerPID: Int32?
+            let matchingPIDs: [Int32]
+        }
+        let idData = try JSONSerialization.data(withJSONObject: idRes, options: [])
+        let decodedID = try JSONDecoder().decode(GuestIdentityEnvelope.self, from: idData)
+        XCTAssertEqual(decodedID.bundleIdentifier, "com.lixiaolai.janus.test-target")
+        XCTAssertEqual(decodedID.binarySHA256, "deadbeef")
+        XCTAssertEqual(decodedID.matchingPIDs, [4242])
+
+        // ax-tree clamps depth into 1...16, nodes into 1...128, and emits Protocol v3 LiveAXNode keys
         let axOut = dispatcher.dispatch(line: try encodeLine([
             "jsonrpc": "2.0",
             "id": 12,
@@ -159,6 +206,33 @@ final class JanusVMGuestContractTests: XCTestCase {
         XCTAssertEqual(axRes["pid"] as? Int, 4242)
         XCTAssertEqual(backend.lastAXDepth, 16)
         XCTAssertEqual(backend.lastAXNodes, 128)
+        let treeDict = try XCTUnwrap(axRes["tree"] as? [String: Any])
+        XCTAssertEqual(treeDict["automationId"] as? String, "win.main")
+        XCTAssertEqual(treeDict["name"] as? String, "Mock Window")
+        XCTAssertEqual(treeDict["controlType"] as? String, "AXWindow")
+        XCTAssertNil(treeDict["identifier"])
+        XCTAssertNil(treeDict["role"])
+        struct LiveAXBounds: Decodable { let x: Int; let y: Int; let width: Int; let height: Int }
+        struct LiveAXNode: Decodable {
+            let automationId: String
+            let name: String
+            let controlType: String
+            let bounds: LiveAXBounds
+            let isEnabled: Bool
+            let hasKeyboardFocus: Bool
+            let toggleState: String?
+            let children: [LiveAXNode]
+        }
+        let treeData = try JSONSerialization.data(withJSONObject: treeDict, options: [])
+        let decodedTree = try JSONDecoder().decode(LiveAXNode.self, from: treeData)
+        XCTAssertEqual(decodedTree.automationId, "win.main")
+        XCTAssertEqual(decodedTree.name, "Mock Window")
+        XCTAssertEqual(decodedTree.controlType, "AXWindow")
+        XCTAssertEqual(decodedTree.children.count, 1)
+        XCTAssertEqual(decodedTree.children[0].automationId, "toggle.sample")
+        XCTAssertEqual(decodedTree.children[0].name, "Sample Toggle")
+        XCTAssertEqual(decodedTree.children[0].controlType, "AXCheckBox")
+        XCTAssertEqual(decodedTree.children[0].toggleState, "on")
 
         // ax-tree with ungranted AX -> -32004 HELPER_UNAVAILABLE
         backend.axTrusted = false
