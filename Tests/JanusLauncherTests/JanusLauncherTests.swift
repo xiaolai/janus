@@ -1,0 +1,135 @@
+import Darwin
+import Foundation
+import JanusLauncherCore
+import JanusProtocol
+import XCTest
+
+final class JanusLauncherTests: XCTestCase {
+    func testAllowlistPermissionsAndSymlinkRefused() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let trueSHA = try LauncherEngine.sha256HexOfFile(at: "/usr/bin/true")
+        let allowlist = LauncherAllowlist(entries: [
+            LauncherAllowlistEntry(id: "true-bin", executablePath: "/usr/bin/true", expectedSHA256: trueSHA),
+        ])
+        let data = try JSONEncoder().encode(allowlist)
+
+        let okFile = dir.appendingPathComponent("ok.json")
+        try data.write(to: okFile)
+        XCTAssertEqual(chmod(okFile.path, 0o600), 0)
+        XCTAssertNoThrow(try LauncherAllowlistLoader.load(from: okFile.path))
+
+        let badPerm = dir.appendingPathComponent("bad.json")
+        try data.write(to: badPerm)
+        XCTAssertEqual(chmod(badPerm.path, 0o644), 0)
+        XCTAssertThrowsError(try LauncherAllowlistLoader.load(from: badPerm.path)) { err in
+            XCTAssertEqual(err as? LauncherAllowlistLoadError, .invalidPermissions(mode: 0o644))
+        }
+
+        let link = dir.appendingPathComponent("link.json")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: okFile.path)
+        XCTAssertThrowsError(try LauncherAllowlistLoader.load(from: link.path)) { err in
+            XCTAssertEqual(err as? LauncherAllowlistLoadError, .symlinkForbidden)
+        }
+
+        // Bad SHA / traversal / bad env key rejected
+        let badEntries = LauncherAllowlist(entries: [
+            LauncherAllowlistEntry(id: "bad-sha", executablePath: "/usr/bin/true", expectedSHA256: "ZZZZ"),
+        ])
+        XCTAssertThrowsError(try LauncherAllowlistLoader.validate(badEntries))
+
+        let badEnv = LauncherAllowlist(entries: [
+            LauncherAllowlistEntry(id: "bad-env", executablePath: "/usr/bin/true", expectedSHA256: trueSHA, allowedEnvKeys: ["1BAD"]),
+        ])
+        XCTAssertThrowsError(try LauncherAllowlistLoader.validate(badEnv))
+    }
+
+    func testSHAMismatchAndLaunchdModeParentCheck() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let allowlistFile = dir.appendingPathComponent("launcher.json")
+        let wrongSHA = String(repeating: "0", count: 64)
+        let cfg = LauncherAllowlist(entries: [
+            LauncherAllowlistEntry(id: "true-bin", executablePath: "/usr/bin/true", expectedSHA256: wrongSHA),
+        ])
+        try JSONEncoder().encode(cfg).write(to: allowlistFile)
+        XCTAssertEqual(chmod(allowlistFile.path, 0o600), 0)
+
+        let engine = LauncherEngine(ppidProvider: { 4242 })
+        let mismatch = engine.run(allowlistPath: allowlistFile.path, entryID: "true-bin")
+        XCTAssertFalse(mismatch.ok)
+        XCTAssertEqual(mismatch.errorCode, LauncherErrorCode.policyDenied.rawValue)
+        XCTAssertEqual(mismatch.detailCode, "binary_sha_mismatch")
+        XCTAssertEqual(mismatch.version, JanusVersion.current)
+
+        let badParent = engine.run(allowlistPath: allowlistFile.path, entryID: "true-bin", launchdMode: true)
+        XCTAssertFalse(badParent.ok)
+        XCTAssertEqual(badParent.errorCode, LauncherErrorCode.invalidParentAttribution.rawValue)
+        XCTAssertEqual(badParent.detailCode, "parent_not_launchd")
+    }
+
+    func testRealSpawnTrueAndSleepTimeoutReaper() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let trueSHA = try LauncherEngine.sha256HexOfFile(at: "/usr/bin/true")
+        let sleepSHA = try LauncherEngine.sha256HexOfFile(at: "/bin/sleep")
+
+        let cfg = LauncherAllowlist(entries: [
+            LauncherAllowlistEntry(id: "true-bin", executablePath: "/usr/bin/true", expectedSHA256: trueSHA),
+            LauncherAllowlistEntry(
+                id: "sleep-bin",
+                executablePath: "/bin/sleep",
+                expectedSHA256: sleepSHA,
+                allowedArgPrefixes: ["5"]
+            ),
+        ])
+        let allowlistFile = dir.appendingPathComponent("real.json")
+        try JSONEncoder().encode(cfg).write(to: allowlistFile)
+        XCTAssertEqual(chmod(allowlistFile.path, 0o600), 0)
+
+        let engine = LauncherEngine(ppidProvider: { 1 })
+
+        let okRes = engine.run(allowlistPath: allowlistFile.path, entryID: "true-bin", launchdMode: true)
+        XCTAssertTrue(okRes.ok)
+        XCTAssertEqual(okRes.exitCode, 0)
+        XCTAssertFalse(okRes.timedOut)
+        XCTAssertEqual(okRes.binarySHA256, trueSHA)
+        XCTAssertEqual(okRes.version, JanusVersion.current)
+
+        // Disallowed argument rejected before spawn
+        let badArg = engine.run(allowlistPath: allowlistFile.path, entryID: "sleep-bin", args: ["99"])
+        XCTAssertFalse(badArg.ok)
+        XCTAssertEqual(badArg.errorCode, LauncherErrorCode.policyDenied.rawValue)
+        XCTAssertEqual(badArg.detailCode, "arg_prefix_denied")
+
+        // Real /bin/sleep 5 killed cleanly on timeout
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        let timeoutRes = engine.run(
+            allowlistPath: allowlistFile.path,
+            entryID: "sleep-bin",
+            args: ["5"],
+            timeoutMs: 150,
+            graceMs: 100
+        )
+        let elapsedMs = Int((DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000)
+        XCTAssertFalse(timeoutRes.ok)
+        XCTAssertTrue(timeoutRes.timedOut)
+        XCTAssertEqual(timeoutRes.detailCode, "process_timed_out")
+        XCTAssertLessThan(elapsedMs, 2_500, "sleep 5 should have been reaped well before 5s")
+    }
+
+    private func makeTempDir() throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jl-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(
+            at: url,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        chmod(url.path, 0o700)
+        return url
+    }
+}

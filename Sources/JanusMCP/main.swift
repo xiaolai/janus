@@ -9,7 +9,7 @@ import JanusTransport
 private enum JanusMCPServer {
     static let protocolVersion = "2025-11-25"
     static let serverName = "janus-mcp"
-    static let serverVersion = "0.1.0"
+    static let serverVersion = JanusVersion.current
     static let maxLineBytes = JanusProtocolConstants.maxFrameBytes // 1 MiB
 
     enum CLIAction {
@@ -243,6 +243,17 @@ private enum JanusMCPServer {
         return Int(exactly: num.int64Value)
     }
 
+    private static func parseFiniteNumberString(_ value: Any) -> String? {
+        guard let num = value as? NSNumber, !isBoolean(num) else {
+            return nil
+        }
+        let doubleVal = num.doubleValue
+        guard doubleVal.isFinite else {
+            return nil
+        }
+        return String(doubleVal)
+    }
+
     private static func allowedArgumentKeys(for toolName: String) -> Set<String> {
         switch toolName {
         case JanusOperation.health, JanusOperation.capabilitiesList:
@@ -251,6 +262,14 @@ private enum JanusMCPServer {
             return ["target", "timeoutMs", "expectedGeneration"]
         case JanusOperation.axTree:
             return ["target", "timeoutMs", "expectedGeneration", "maxDepth", "maxNodes"]
+        case JanusOperation.appleEventsQuery:
+            return ["target", "timeoutMs", "queryId"]
+        case JanusOperation.workspaceRead:
+            return ["target", "timeoutMs", "path", "root"]
+        case JanusOperation.workspaceWrite:
+            return ["target", "timeoutMs", "path", "root", "contentBase64"]
+        case JanusOperation.inputSend:
+            return ["target", "timeoutMs", "action", "x", "y", "button", "keyCode", "modifiers", "text"]
         default:
             return []
         }
@@ -284,26 +303,64 @@ private enum JanusMCPServer {
                 CapabilityDescriptor(name: JanusOperation.testWindowTitle, requiredService: "Accessibility", readOnly: true, maxDeadlineMs: JanusProtocolConstants.maxDeadlineMs),
                 CapabilityDescriptor(name: JanusOperation.axTree, requiredService: "Accessibility", readOnly: true, maxDeadlineMs: JanusProtocolConstants.maxDeadlineMs),
                 CapabilityDescriptor(name: JanusOperation.capture, requiredService: "ScreenCapture", readOnly: true, maxDeadlineMs: JanusProtocolConstants.maxDeadlineMs),
+                CapabilityDescriptor(name: JanusOperation.appleEventsQuery, requiredService: "Automation", readOnly: true, maxDeadlineMs: 4_000),
+                CapabilityDescriptor(name: JanusOperation.workspaceRead, requiredService: nil, readOnly: true, maxDeadlineMs: JanusProtocolConstants.maxDeadlineMs),
+                CapabilityDescriptor(name: JanusOperation.workspaceWrite, requiredService: nil, readOnly: false, maxDeadlineMs: JanusProtocolConstants.maxDeadlineMs),
+                CapabilityDescriptor(name: JanusOperation.inputSend, requiredService: "PostEvent", readOnly: false, maxDeadlineMs: 2_000),
             ]
         }
 
         for desc in capDescriptors {
             var props: [String: Any] = [
                 "target": ["type": "string", "description": "Allowlisted target ID."],
-                "timeoutMs": ["type": "integer", "description": "Bounded request deadline in ms (1..5000)."],
+                "timeoutMs": ["type": "integer", "description": "Bounded request deadline in ms (1..\(desc.maxDeadlineMs))."],
             ]
-            if desc.name == JanusOperation.axTree {
+            var required: [String] = ["target"]
+            switch desc.name {
+            case JanusOperation.axTree:
                 props["maxDepth"] = ["type": "integer", "description": "Maximum tree depth (1..8)."]
                 props["maxNodes"] = ["type": "integer", "description": "Maximum nodes returned (1..128)."]
-            }
-            if desc.name == JanusOperation.testWindowTitle || desc.name == JanusOperation.axTree || desc.name == JanusOperation.capture {
                 props["expectedGeneration"] = ["type": "string", "description": "Optional launch generation fence token."]
+            case JanusOperation.testWindowTitle, JanusOperation.capture:
+                props["expectedGeneration"] = ["type": "string", "description": "Optional launch generation fence token."]
+            case JanusOperation.appleEventsQuery:
+                props["queryId"] = [
+                    "type": "string",
+                    "description": "Fixed read-only query ID (frontmost_window_count, document_count, running_state).",
+                    "enum": ["frontmost_window_count", "document_count", "running_state"],
+                ]
+                required.append("queryId")
+            case JanusOperation.workspaceRead:
+                props["path"] = ["type": "string", "description": "Relative path inside an allowlisted workspace root."]
+                props["root"] = ["type": "string", "description": "Optional allowlisted workspace root selector."]
+                required.append("path")
+            case JanusOperation.workspaceWrite:
+                props["path"] = ["type": "string", "description": "Relative path inside an allowlisted workspace root."]
+                props["root"] = ["type": "string", "description": "Optional allowlisted workspace root selector."]
+                props["contentBase64"] = ["type": "string", "description": "Base64-encoded file contents (max 256 KiB decoded)."]
+                required.append(contentsOf: ["path", "contentBase64"])
+            case JanusOperation.inputSend:
+                props["action"] = [
+                    "type": "string",
+                    "description": "Synthetic input action (click, key, text).",
+                    "enum": ["click", "key", "text"],
+                ]
+                props["x"] = ["type": "number", "description": "Finite X coordinate (0..16384) for click."]
+                props["y"] = ["type": "number", "description": "Finite Y coordinate (0..16384) for click."]
+                props["button"] = ["type": "string", "description": "Mouse button (left, right) for click."]
+                props["keyCode"] = ["type": "integer", "description": "Virtual key code (0..127) for key."]
+                props["modifiers"] = ["type": "string", "description": "Comma-separated modifiers (command,shift,option,control)."]
+                props["text"] = ["type": "string", "description": "Text string (<= 256 scalars, no control chars)."]
+                required.append("action")
+            default:
+                break
             }
+            let modeLabel = desc.readOnly ? "Read-only" : "Scoped"
             tools.append(toolDefinition(
                 name: desc.name,
-                description: "Read-only Janus capability '\(desc.name)' (requires \(desc.requiredService ?? "none")).",
+                description: "\(modeLabel) Janus capability '\(desc.name)' (requires \(desc.requiredService ?? "none")).",
                 properties: props,
-                required: ["target"]
+                required: required
             ))
         }
         return tools
@@ -382,6 +439,31 @@ private enum JanusMCPServer {
                 return
             }
             reqParams["expectedGeneration"] = gen
+        }
+        for stringKey in ["queryId", "path", "root", "contentBase64", "action", "button", "modifiers", "text"] {
+            if let rawVal = args[stringKey] {
+                guard !isBoolean(rawVal), let strVal = rawVal as? String else {
+                    writeRPCError(id: id, code: -32602, message: "Invalid argument: \(stringKey)")
+                    return
+                }
+                reqParams[stringKey] = strVal
+            }
+        }
+        for numKey in ["x", "y"] {
+            if let rawVal = args[numKey] {
+                guard let numStr = parseFiniteNumberString(rawVal) else {
+                    writeRPCError(id: id, code: -32602, message: "Invalid argument: \(numKey)")
+                    return
+                }
+                reqParams[numKey] = numStr
+            }
+        }
+        if let rawKeyCode = args["keyCode"] {
+            guard let keyCode = parseStrictInt(rawKeyCode) else {
+                writeRPCError(id: id, code: -32602, message: "Invalid argument: keyCode")
+                return
+            }
+            reqParams["keyCode"] = String(keyCode)
         }
 
         let requestedTimeout: Int

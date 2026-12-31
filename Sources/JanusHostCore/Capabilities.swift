@@ -64,6 +64,8 @@ public struct CapabilityError: Error, Sendable, Equatable {
 
 public protocol CapabilityProvider: Sendable {
     var descriptor: CapabilityDescriptor { get }
+    /// Whether this capability requires an unlocked Aqua GUI session.
+    var requiresAquaSession: Bool { get }
     /// Promptless permission check only — NEVER triggers interactive TCC dialogs.
     func preflight() -> CapabilityPreflight
     func execute(
@@ -71,6 +73,10 @@ public protocol CapabilityProvider: Sendable {
         target: AllowlistTarget,
         deadline: DispatchTime
     ) throws -> CapabilityExecutionResult
+}
+
+public extension CapabilityProvider {
+    var requiresAquaSession: Bool { true }
 }
 
 /// Immutable compile-time static registry of capabilities (no dynamic plugin loading).

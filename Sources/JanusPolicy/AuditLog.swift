@@ -13,6 +13,7 @@ public struct AuditRecord: Codable, Sendable, Equatable {
     public let durationMs: Int
     public let resultCode: String
     public let policyVersion: String
+    public let attributionId: String?
 
     private static let allowedResultCodes: Set<String> = {
         var set = Set(JanusErrorCode.allCases.map(\.rawValue))
@@ -28,7 +29,8 @@ public struct AuditRecord: Codable, Sendable, Equatable {
         operation: String,
         durationMs: Int,
         resultCode: String,
-        policyVersion: String
+        policyVersion: String,
+        attributionId: String? = nil
     ) {
         self.ts = Self.sanitizeTimestamp(ts)
         self.requestId = Self.sanitizeRequestID(requestId)
@@ -38,6 +40,7 @@ public struct AuditRecord: Codable, Sendable, Equatable {
         self.durationMs = max(0, durationMs)
         self.resultCode = Self.allowedResultCodes.contains(resultCode) ? resultCode : JanusErrorCode.internalError.rawValue
         self.policyVersion = Self.sanitizePolicyVersion(policyVersion)
+        self.attributionId = attributionId.flatMap { AllowlistLoader.isSafeToken($0, maxLength: 64) ? $0 : nil }
     }
 
     public static func isoTimestampNow() -> String {

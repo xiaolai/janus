@@ -286,6 +286,138 @@ final class JanusPolicyTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: "\(logPath).1"))
     }
 
+    func testAttributionTokenValidationAndVerification() throws {
+        let rawToken = "janus-tok-SUPER_SECRET_RAW_VALUE_9876"
+        let digest = AttributionTokenStore.sha256Hex(of: rawToken)
+        XCTAssertEqual(digest.count, 64)
+        XCTAssertTrue(AllowlistLoader.isLowerHexSHA256(digest))
+        XCTAssertTrue(AttributionTokenStore.constantTimeEqual(digest, digest))
+        XCTAssertFalse(AttributionTokenStore.constantTimeEqual(digest, String(repeating: "0", count: 64)))
+
+        let entry = AttributionTokenEntry(
+            tokenId: "ci-runner-1",
+            sha256: digest,
+            label: "CI Runner 1",
+            allowedOperations: [JanusOperation.testWindowTitle]
+        )
+
+        XCTAssertEqual(
+            AttributionTokenStore.verify(rawToken: rawToken, operation: JanusOperation.testWindowTitle, entries: [entry]),
+            entry
+        )
+        XCTAssertNil(
+            AttributionTokenStore.verify(rawToken: rawToken, operation: JanusOperation.axTree, entries: [entry])
+        )
+        XCTAssertNil(
+            AttributionTokenStore.verify(rawToken: "wrong-token", operation: JanusOperation.testWindowTitle, entries: [entry])
+        )
+        XCTAssertNil(
+            AttributionTokenStore.verify(rawToken: rawToken, operation: JanusOperation.testWindowTitle, entries: nil)
+        )
+        XCTAssertNil(
+            AttributionTokenStore.verify(rawToken: "", operation: JanusOperation.testWindowTitle, entries: [entry])
+        )
+
+        // Allowlist validation accepts valid entry and rejects duplicates, uppercase hex, bad tokenId, control op.
+        let validConfig = AllowlistConfig(
+            policyVersion: "v2",
+            targets: [],
+            attributionTokens: [entry]
+        )
+        XCTAssertNoThrow(try AllowlistLoader.validate(validConfig))
+
+        let dupID = AllowlistConfig(
+            policyVersion: "v2",
+            targets: [],
+            attributionTokens: [
+                entry,
+                AttributionTokenEntry(tokenId: "ci-runner-1", sha256: String(repeating: "a", count: 64), label: "Other"),
+            ]
+        )
+        XCTAssertThrowsError(try AllowlistLoader.validate(dupID))
+
+        let badSHA = AllowlistConfig(
+            policyVersion: "v2",
+            targets: [],
+            attributionTokens: [
+                AttributionTokenEntry(tokenId: "t2", sha256: digest.uppercased(), label: "Bad SHA"),
+            ]
+        )
+        XCTAssertThrowsError(try AllowlistLoader.validate(badSHA))
+
+        let controlOp = AllowlistConfig(
+            policyVersion: "v2",
+            targets: [],
+            attributionTokens: [
+                AttributionTokenEntry(tokenId: "t3", sha256: digest, label: "Control", allowedOperations: [JanusOperation.health]),
+            ]
+        )
+        XCTAssertThrowsError(try AllowlistLoader.validate(controlOp))
+
+        // AuditRecord accepts safe attributionId and strips unsafe values.
+        let safeRec = AuditRecord(
+            requestId: "req-1",
+            peerBundle: "com.example.cli",
+            peerUID: 501,
+            operation: JanusOperation.testWindowTitle,
+            durationMs: 1,
+            resultCode: "OK",
+            policyVersion: "v2",
+            attributionId: "ci-runner-1"
+        )
+        XCTAssertEqual(safeRec.attributionId, "ci-runner-1")
+
+        let unsafeRec = AuditRecord(
+            requestId: "req-2",
+            peerBundle: "com.example.cli",
+            peerUID: 501,
+            operation: JanusOperation.testWindowTitle,
+            durationMs: 1,
+            resultCode: "OK",
+            policyVersion: "v2",
+            attributionId: "bad token=secret"
+        )
+        XCTAssertNil(unsafeRec.attributionId)
+    }
+
+    func testAllowlistWorkspaceRootDenials() {
+        let denied = [
+            "/",
+            "/System",
+            "/System/Library",
+            "/Library",
+            "/Library/Preferences",
+            "/usr",
+            "/usr/local",
+            "/bin",
+            "/sbin",
+            "/etc",
+            "/private/etc",
+            "/private/etc/hosts",
+            "/var",
+            "/private/var",
+            "/dev",
+            "/Volumes",
+            "/Volumes/External",
+            "/tmp/a/../b",
+            "/tmp/a/./b",
+            "/tmp/user/.ssh",
+            "/tmp/user/.gnupg/keys",
+            "/tmp/user/.aws",
+            "/tmp/user/Library/Keychains/login.keychain-db",
+            "/tmp/com.apple.TCC/TCC.db",
+            "relative/path",
+            "/tmp/nul\0byte",
+        ]
+        for path in denied {
+            XCTAssertFalse(AllowlistLoader.isAllowedWorkspaceRoot(path), "Expected denied workspace root: \(path)")
+        }
+
+        XCTAssertTrue(AllowlistLoader.isAllowedWorkspaceRoot("/var/folders/xx/yy/T/ws"))
+        XCTAssertTrue(AllowlistLoader.isAllowedWorkspaceRoot("/private/var/folders/xx/yy/T/ws"))
+        XCTAssertTrue(AllowlistLoader.isAllowedWorkspaceRoot("/tmp/janus-workspace"))
+    }
+
     private func makeTempDir(permissions: mode_t) throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("jp-\(UUID().uuidString.prefix(8))")

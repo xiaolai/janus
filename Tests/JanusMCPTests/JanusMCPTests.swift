@@ -103,6 +103,8 @@ final class JanusMCPTests: XCTestCase {
         // 1. initialize
         let initResult = byID[1]?["result"] as? [String: Any]
         XCTAssertEqual(initResult?["protocolVersion"] as? String, "2025-11-25")
+        let serverInfo = initResult?["serverInfo"] as? [String: Any]
+        XCTAssertEqual(serverInfo?["version"] as? String, JanusVersion.current)
 
         // 2. ping
         XCTAssertNotNil(byID[2]?["result"])
@@ -143,14 +145,29 @@ final class JanusMCPTests: XCTestCase {
             socketPath: dir.appendingPathComponent("missing.sock").path,
             requests: [
                 #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"health","arguments":{}}}"#,
+                #"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
             ]
         )
-        XCTAssertEqual(lines.count, 1)
+        XCTAssertEqual(lines.count, 2)
         let result = lines[0]["result"] as? [String: Any]
         XCTAssertEqual(result?["isError"] as? Bool, true)
         let structured = result?["structuredContent"] as? [String: Any]
         let err = structured?["error"] as? [String: Any]
         XCTAssertEqual(err?["code"] as? String, "HOST_UNAVAILABLE")
+
+        let tools = ((lines[1]["result"] as? [String: Any])?["tools"] as? [[String: Any]]) ?? []
+        let names = Set(tools.compactMap { $0["name"] as? String })
+        XCTAssertEqual(names, Set([
+            "health",
+            "capabilities.list",
+            "test_window.title",
+            "ax.tree",
+            "capture",
+            "apple_events.query",
+            "workspace.read",
+            "workspace.write",
+            "input.send",
+        ]))
     }
 
     func testMCPValidationRejectsMalformedRequestsAndHelpExits() throws {
@@ -196,12 +213,14 @@ final class JanusMCPTests: XCTestCase {
                 #"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"ax.tree","arguments":{"target":"fixture-app","maxDepth":true}}}"#,
                 #"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"ax.tree","arguments":{"target":"fixture-app","maxNodes":true}}}"#,
                 #"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"ax.tree","arguments":{"target":"fixture-app","expectedGeneration":true}}}"#,
+                #"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"input.send","arguments":{"target":"fixture-app","action":"click","x":true,"y":10}}}"#,
+                #"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"input.send","arguments":{"target":"fixture-app","action":"key","keyCode":true}}}"#,
                 oversized,
                 #"{"jsonrpc":"2.0","id":9,"method":"ping"}"#,
             ]
         )
 
-        XCTAssertEqual(lines.count, 11)
+        XCTAssertEqual(lines.count, 13)
 
         // 0: jsonrpc "1.0" -> -32600
         XCTAssertEqual((lines[0]["error"] as? [String: Any])?["code"] as? Int, -32600)
@@ -240,13 +259,21 @@ final class JanusMCPTests: XCTestCase {
         XCTAssertEqual((lines[8]["error"] as? [String: Any])?["code"] as? Int, -32602)
         XCTAssertEqual(lines[8]["id"] as? Int, 8)
 
-        // 9: oversized line (> 1 MiB) -> -32600
-        XCTAssertEqual((lines[9]["error"] as? [String: Any])?["code"] as? Int, -32600)
-        XCTAssertTrue(lines[9]["id"] is NSNull)
+        // 9: x: true -> -32602
+        XCTAssertEqual((lines[9]["error"] as? [String: Any])?["code"] as? Int, -32602)
+        XCTAssertEqual(lines[9]["id"] as? Int, 10)
 
-        // 10: resyncs cleanly and serves subsequent ping
-        XCTAssertEqual(lines[10]["id"] as? Int, 9)
-        XCTAssertNotNil(lines[10]["result"])
+        // 10: keyCode: true -> -32602
+        XCTAssertEqual((lines[10]["error"] as? [String: Any])?["code"] as? Int, -32602)
+        XCTAssertEqual(lines[10]["id"] as? Int, 11)
+
+        // 11: oversized line (> 1 MiB) -> -32600
+        XCTAssertEqual((lines[11]["error"] as? [String: Any])?["code"] as? Int, -32600)
+        XCTAssertTrue(lines[11]["id"] is NSNull)
+
+        // 12: resyncs cleanly and serves subsequent ping
+        XCTAssertEqual(lines[12]["id"] as? Int, 9)
+        XCTAssertNotNil(lines[12]["result"])
     }
 
     private func locateMCPBinary() throws -> URL {

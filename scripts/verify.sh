@@ -14,27 +14,62 @@ if [[ -n "${JANUS_BUILD_PATH:-}" ]]; then
   BUILD_ARGS=(--build-path "${JANUS_BUILD_PATH}")
 fi
 
-echo "==> [1/5] Running swift test"
+echo "==> [1/6] Checking VERSION consistency"
+python3 - "${REPO_ROOT}" <<'PY'
+import pathlib
+import plistlib
+import re
+import sys
+
+root = pathlib.Path(sys.argv[1]).resolve()
+version_txt = (root / "VERSION").read_text(encoding="utf-8").strip()
+if not version_txt:
+    print("error: root VERSION file is empty", file=sys.stderr)
+    sys.exit(1)
+
+swift_src = (root / "Sources/JanusProtocol/JanusVersion.swift").read_text(encoding="utf-8")
+match = re.search(r'public\s+static\s+let\s+current\s*=\s*"([^"]+)"', swift_src)
+if not match:
+    print("error: could not parse JanusVersion.current", file=sys.stderr)
+    sys.exit(1)
+swift_ver = match.group(1)
+
+with (root / "Packaging/Info.plist").open("rb") as fh:
+    plist_data = plistlib.load(fh)
+plist_ver = str(plist_data.get("CFBundleShortVersionString", ""))
+
+if not (version_txt == swift_ver == plist_ver):
+    print(
+        f"error: VERSION drift detected (VERSION={version_txt!r}, "
+        f"JanusVersion.swift={swift_ver!r}, Info.plist={plist_ver!r})",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+print(f"VERSION parity OK: {version_txt}")
+PY
+
+echo "==> [2/6] Running swift test"
 swift test ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}
 
 if [[ "${JANUS_SKIP_MUTANTS:-0}" != "1" ]]; then
-  echo "==> [2/5] Running live source mutant check"
+  echo "==> [3/6] Running live source mutant check"
   MUTANT_ARGS=(--repo "${REPO_ROOT}")
   if [[ -n "${JANUS_BUILD_PATH:-}" ]]; then
     MUTANT_ARGS+=(--build-path "${JANUS_BUILD_PATH}-mutants")
   fi
   PYTHONDONTWRITEBYTECODE=1 python3 "${REPO_ROOT}/scripts/mutant_check.py" "${MUTANT_ARGS[@]}"
 else
-  echo "==> [2/5] Skipping mutant check (JANUS_SKIP_MUTANTS=1)"
+  echo "==> [3/6] Skipping mutant check (JANUS_SKIP_MUTANTS=1)"
 fi
 
-echo "==> [3/5] Building release binaries"
+echo "==> [4/6] Building release binaries"
 swift build -c release ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}
 
-echo "==> [4/5] Checking privilege-boundary linkages (otool -L)"
+echo "==> [5/6] Checking privilege-boundary linkages (otool -L)"
 BIN_DIR="$(swift build -c release ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} --show-bin-path)"
 FORBIDDEN_FW_RE='/(AppKit|ApplicationServices|ScreenCaptureKit)\.framework/'
-for bin_name in janus janus-mcp; do
+for bin_name in janus janus-mcp janus-launcher; do
   bin_path="${BIN_DIR}/${bin_name}"
   if [[ ! -x "${bin_path}" ]]; then
     echo "error: expected release binary missing: ${bin_path}" >&2
@@ -47,7 +82,7 @@ for bin_name in janus janus-mcp; do
   fi
 done
 
-echo "==> [5/5] Running static anti-escape-hatch & secret hygiene scan"
+echo "==> [6/6] Running static anti-escape-hatch & secret hygiene scan"
 python3 - "${REPO_ROOT}" <<'PY'
 import pathlib
 import re

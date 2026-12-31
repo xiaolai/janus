@@ -6,9 +6,20 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 cd "${REPO_ROOT}"
 
 DIST_DIR="${REPO_ROOT}/dist"
+VERSION_FILE="${REPO_ROOT}/VERSION"
 ENTITLEMENTS="${REPO_ROOT}/Packaging/JanusHost.entitlements"
 HOST_PLIST="${REPO_ROOT}/Packaging/Info.plist"
 HOST_LAUNCHAGENT_PLIST="${REPO_ROOT}/Packaging/launchd/com.lixiaolai.janus.host.plist"
+
+if [[ ! -f "${VERSION_FILE}" ]]; then
+  echo "error: missing ${VERSION_FILE}" >&2
+  exit 1
+fi
+JANUS_VERSION="$(tr -d '[:space:]' < "${VERSION_FILE}")"
+if [[ -z "${JANUS_VERSION}" ]]; then
+  echo "error: empty version in ${VERSION_FILE}" >&2
+  exit 1
+fi
 
 if [[ ! -f "${HOST_PLIST}" ]]; then
   echo "error: missing ${HOST_PLIST}" >&2
@@ -66,6 +77,19 @@ mkdir -p "${HOST_APP}/Contents/MacOS" "${HOST_APP}/Contents/Library/LaunchAgents
 cp -f "${BIN_DIR}/JanusHostApp" "${HOST_APP}/Contents/MacOS/JanusHostApp"
 chmod 755 "${HOST_APP}/Contents/MacOS/JanusHostApp"
 cp -f "${HOST_PLIST}" "${HOST_APP}/Contents/Info.plist"
+python3 - "${HOST_APP}/Contents/Info.plist" "${JANUS_VERSION}" <<'PY'
+import pathlib
+import plistlib
+import sys
+
+plist_path = pathlib.Path(sys.argv[1])
+version = sys.argv[2]
+with plist_path.open("rb") as fh:
+    data = plistlib.load(fh)
+data["CFBundleShortVersionString"] = version
+with plist_path.open("wb") as fh:
+    plistlib.dump(data, fh, sort_keys=True)
+PY
 printf 'APPL????' > "${HOST_APP}/Contents/PkgInfo"
 
 EMBEDDED_AGENT_PLIST="${HOST_APP}/Contents/Library/LaunchAgents/com.lixiaolai.janus.host.plist"
@@ -102,7 +126,7 @@ TEST_APP="${DIST_DIR}/JanusTestTargetApp.app"
 mkdir -p "${TEST_APP}/Contents/MacOS"
 cp -f "${BIN_DIR}/JanusTestTargetApp" "${TEST_APP}/Contents/MacOS/JanusTestTargetApp"
 chmod 755 "${TEST_APP}/Contents/MacOS/JanusTestTargetApp"
-cat > "${TEST_APP}/Contents/Info.plist" <<'PLIST'
+cat > "${TEST_APP}/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -120,9 +144,9 @@ cat > "${TEST_APP}/Contents/Info.plist" <<'PLIST'
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.0</string>
+	<string>${JANUS_VERSION}</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>2</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>NSHighResolutionCapable</key>

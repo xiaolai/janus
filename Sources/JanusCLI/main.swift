@@ -6,7 +6,7 @@ import JanusTransport
 /// Thin fail-closed JSON CLI adapter (`janus`).
 /// Links ONLY `JanusProtocol` and `JanusTransport` (zero GUI/TCC frameworks).
 private enum JanusCLI {
-    static let version = "0.1.0"
+    static let version = JanusVersion.current
 
     static func main() -> Never {
         let args = Array(CommandLine.arguments.dropFirst())
@@ -57,6 +57,39 @@ private enum JanusCLI {
             if let gen = optionValue("--expected-generation", in: callArgs) {
                 params["expectedGeneration"] = gen
             }
+            if let queryId = optionValue("--query-id", in: callArgs) {
+                params["queryId"] = queryId
+            }
+            if let path = optionValue("--path", in: callArgs) {
+                params["path"] = path
+            }
+            if let root = optionValue("--root", in: callArgs) {
+                params["root"] = root
+            }
+            if let contentBase64 = optionValue("--content-base64", in: callArgs) {
+                params["contentBase64"] = contentBase64
+            }
+            if let action = optionValue("--action", in: callArgs) {
+                params["action"] = action
+            }
+            if let x = optionValue("--x", in: callArgs) {
+                params["x"] = x
+            }
+            if let y = optionValue("--y", in: callArgs) {
+                params["y"] = y
+            }
+            if let button = optionValue("--button", in: callArgs) {
+                params["button"] = button
+            }
+            if let keyCode = optionValue("--key-code", in: callArgs) {
+                params["keyCode"] = keyCode
+            }
+            if let modifiers = optionValue("--modifiers", in: callArgs) {
+                params["modifiers"] = modifiers
+            }
+            if let text = optionValue("--text", in: callArgs) {
+                params["text"] = text
+            }
             runRPC(
                 operation: op,
                 args: callArgs,
@@ -67,10 +100,12 @@ private enum JanusCLI {
         case "doctor":
             let socketPath = optionValue("--socket", in: rest) ?? JanusSocketPath.defaultPath
             let timeoutMs = parseTimeout(in: rest)
+            let attributionToken = resolveAttributionToken(in: rest, operation: "doctor")
             let socketPresent = UnixSocketClient.isSocketPresent(at: socketPath)
             let request = JanusRequest(
                 operation: JanusOperation.health,
-                deadlineMs: timeoutMs
+                deadlineMs: timeoutMs,
+                attributionToken: attributionToken
             )
             do {
                 let clientResp = try UnixSocketClient.send(
@@ -132,10 +167,12 @@ private enum JanusCLI {
     ) -> Never {
         let socketPath = optionValue("--socket", in: args) ?? JanusSocketPath.defaultPath
         let timeoutMs = parseTimeout(in: args)
+        let attributionToken = resolveAttributionToken(in: args, operation: operation)
         let request = JanusRequest(
             operation: operation,
             deadlineMs: timeoutMs,
-            params: params
+            params: params,
+            attributionToken: attributionToken
         )
         do {
             let clientResp = try UnixSocketClient.send(
@@ -163,6 +200,30 @@ private enum JanusCLI {
             )
             exit(JanusErrorCode.internalError.cliExitCode)
         }
+    }
+
+    private static func resolveAttributionToken(in args: [String], operation: String) -> String? {
+        guard let idx = args.firstIndex(of: "--attribution-token-env") else {
+            return nil
+        }
+        guard idx + 1 < args.count else {
+            emitJSONError(
+                operation: operation,
+                error: JanusError(code: .invalidRequest, detailCode: "missing_attribution_token_env")
+            )
+            exit(JanusErrorCode.invalidRequest.cliExitCode)
+        }
+        let envVarName = args[idx + 1]
+        guard !envVarName.isEmpty,
+              let value = ProcessInfo.processInfo.environment[envVarName],
+              !value.isEmpty else {
+            emitJSONError(
+                operation: operation,
+                error: JanusError(code: .invalidRequest, detailCode: "missing_attribution_token_env")
+            )
+            exit(JanusErrorCode.invalidRequest.cliExitCode)
+        }
+        return value
     }
 
     private static func optionValue(_ flag: String, in args: [String]) -> String? {

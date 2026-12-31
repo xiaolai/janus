@@ -145,6 +145,25 @@ final class JanusProtocolTests: XCTestCase {
             from: try FrameCodec.decodeFrame(from: try FrameCodec.encodeJSON(treeResp)).payload
         )
         XCTAssertEqual(treeDecoded, treeResp)
+
+        // New Phase C operation kinds map to worker lane (2), unknown stays 5.
+        XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.appleEventsQuery), 2)
+        XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.workspaceRead), 2)
+        XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.workspaceWrite), 2)
+        XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.inputSend), 2)
+        XCTAssertEqual(JanusOperation.opKind(for: "nonexistent.op"), 5)
+
+        let payloads: [JanusPayload] = [
+            .appleEventsQuery(AppleEventsQueryResult(targetId: "t1", queryId: "running_state", value: "true", cached: false)),
+            .workspaceRead(WorkspaceReadResult(targetId: "t1", relativePath: "a.txt", bytes: 2, sha256: String(repeating: "a", count: 64), contentBase64: "aGk=")),
+            .workspaceWrite(WorkspaceWriteResult(targetId: "t1", relativePath: "a.txt", bytes: 2, sha256: String(repeating: "a", count: 64))),
+            .inputSend(InputSendResult(targetId: "t1", action: "click", eventsSent: 2)),
+        ]
+        for payload in payloads {
+            let r = JanusResponse.success(requestId: "r-c", operation: JanusOperation.health, policyVersion: "v2", durationMs: 1, payload: payload)
+            let d = try FrameCodec.decodeJSON(JanusResponse.self, from: try FrameCodec.decodeFrame(from: try FrameCodec.encodeJSON(r)).payload)
+            XCTAssertEqual(d, r)
+        }
     }
 
     func testSocketPathValidation() throws {

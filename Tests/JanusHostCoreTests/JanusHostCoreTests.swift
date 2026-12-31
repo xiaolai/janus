@@ -326,6 +326,191 @@ final class JanusHostCoreTests: XCTestCase {
         XCTAssertEqual(workerResp.response.error?.detailCode, "audit_write_failed")
     }
 
+    func testAttributionTokenEnforcementAndRawTokenCanary() throws {
+        let dir = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let socketPath = dir.appendingPathComponent("tok.sock").path
+        let auditPath = dir.appendingPathComponent("audit.log").path
+
+        let rawCanaryToken = "RAW_ATTRIBUTION_SECRET_CANARY_XYZZY_4019"
+        let tokenEntry = AttributionTokenEntry(
+            tokenId: "agent-ci-42",
+            sha256: AttributionTokenStore.sha256Hex(of: rawCanaryToken),
+            label: "CI Agent",
+            allowedOperations: [JanusOperation.testWindowTitle]
+        )
+
+        let allowlist = AllowlistConfig(
+            policyVersion: "v2-tok",
+            targets: [AllowlistTarget(
+                id: "fixture-app",
+                bundleIdentifier: "com.example.JanusTestTarget",
+                allowedOperations: [JanusOperation.testWindowTitle]
+            )],
+            attributionTokens: [tokenEntry]
+        )
+
+        let runtime = JanusHostRuntime(
+            socketPath: socketPath,
+            allowlist: allowlist,
+            auditLog: try AuditLog(path: auditPath),
+            authenticator: AllowPeerAuth(),
+            registry: CapabilityRegistry(providers: [StubTitleProvider()]),
+            sessionProvider: StaticSessionStateProvider(.unlockedAqua)
+        )
+        try runtime.start()
+        defer { runtime.stop() }
+
+        // 1. Valid token succeeds and writes attributionId into AuditLog
+        let okResp = try UnixSocketClient.send(
+            request: JanusRequest(
+                requestId: "tok-ok-1",
+                operation: JanusOperation.testWindowTitle,
+                params: ["target": "fixture-app"],
+                attributionToken: rawCanaryToken
+            ),
+            socketPath: socketPath
+        )
+        XCTAssertTrue(okResp.response.ok)
+
+        // 2. Wrong token fails closed with POLICY_DENIED / invalid_attribution_token
+        let badResp = try UnixSocketClient.send(
+            request: JanusRequest(
+                requestId: "tok-bad-1",
+                operation: JanusOperation.testWindowTitle,
+                params: ["target": "fixture-app"],
+                attributionToken: "WRONG_SECRET_CANARY_TOKEN_0000"
+            ),
+            socketPath: socketPath
+        )
+        XCTAssertFalse(badResp.response.ok)
+        XCTAssertEqual(badResp.response.error?.code, .policyDenied)
+        XCTAssertEqual(badResp.response.error?.detailCode, "invalid_attribution_token")
+
+        // 3. Op-scoped token denied on disallowed operation (health)
+        let scopedDeny = try UnixSocketClient.send(
+            request: JanusRequest(
+                requestId: "tok-scope-1",
+                operation: JanusOperation.health,
+                attributionToken: rawCanaryToken
+            ),
+            socketPath: socketPath
+        )
+        XCTAssertFalse(scopedDeny.response.ok)
+        XCTAssertEqual(scopedDeny.response.error?.code, .policyDenied)
+        XCTAssertEqual(scopedDeny.response.error?.detailCode, "invalid_attribution_token")
+
+        // 4. Token presented when allowlist has nil attributionTokens store fails closed
+        let emptyStoreSocket = dir.appendingPathComponent("tok2.sock").path
+        let emptyStoreAudit = dir.appendingPathComponent("audit2.log").path
+        let runtimeNoStore = JanusHostRuntime(
+            socketPath: emptyStoreSocket,
+            allowlist: AllowlistConfig(
+                policyVersion: "v2-no-tok",
+                targets: [AllowlistTarget(
+                    id: "fixture-app",
+                    bundleIdentifier: "com.example.JanusTestTarget",
+                    allowedOperations: [JanusOperation.testWindowTitle]
+                )]
+            ),
+            auditLog: try AuditLog(path: emptyStoreAudit),
+            authenticator: AllowPeerAuth(),
+            registry: CapabilityRegistry(providers: [StubTitleProvider()]),
+            sessionProvider: StaticSessionStateProvider(.unlockedAqua)
+        )
+        try runtimeNoStore.start()
+        defer { runtimeNoStore.stop() }
+
+        let noStoreResp = try UnixSocketClient.send(
+            request: JanusRequest(
+                requestId: "tok-nostore-1",
+                operation: JanusOperation.testWindowTitle,
+                params: ["target": "fixture-app"],
+                attributionToken: rawCanaryToken
+            ),
+            socketPath: emptyStoreSocket
+        )
+        XCTAssertFalse(noStoreResp.response.ok)
+        XCTAssertEqual(noStoreResp.response.error?.code, .policyDenied)
+        XCTAssertEqual(noStoreResp.response.error?.detailCode, "invalid_attribution_token")
+
+        // 5. Canary proof: raw tokens NEVER appear in AuditLog JSONL, only tokenId appears!
+        let auditContents = try String(contentsOfFile: auditPath, encoding: .utf8)
+        XCTAssertFalse(auditContents.contains(rawCanaryToken))
+        XCTAssertFalse(auditContents.contains("WRONG_SECRET_CANARY_TOKEN_0000"))
+        XCTAssertTrue(auditContents.contains("\"attributionId\":\"agent-ci-42\""))
+
+        let audit2Contents = try String(contentsOfFile: emptyStoreAudit, encoding: .utf8)
+        XCTAssertFalse(audit2Contents.contains(rawCanaryToken))
+    }
+
+    func testHeadlessProviderRunsWhenGUIAbsent() throws {
+        final class HeadlessStubProvider: CapabilityProvider {
+            let descriptor = CapabilityDescriptor(
+                name: JanusOperation.workspaceRead,
+                requiredService: nil,
+                readOnly: true,
+                maxDeadlineMs: 5000
+            )
+            var requiresAquaSession: Bool { false }
+            func preflight() -> CapabilityPreflight { .granted }
+            func execute(request: JanusRequest, target: AllowlistTarget, deadline: DispatchTime) throws -> CapabilityExecutionResult {
+                CapabilityExecutionResult(payload: .workspaceRead(WorkspaceReadResult(
+                    targetId: target.id,
+                    relativePath: "a.txt",
+                    bytes: 2,
+                    sha256: String(repeating: "0", count: 64),
+                    contentBase64: Data("hi".utf8).base64EncodedString()
+                )))
+            }
+        }
+
+        let dir = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let socketPath = dir.appendingPathComponent("h2.sock").path
+        let auditPath = dir.appendingPathComponent("audit.log").path
+
+        let runtime = JanusHostRuntime(
+            socketPath: socketPath,
+            allowlist: AllowlistConfig(
+                policyVersion: "v2-headless",
+                targets: [AllowlistTarget(
+                    id: "ws-target",
+                    bundleIdentifier: "com.example.Workspace",
+                    allowedOperations: [JanusOperation.workspaceRead, JanusOperation.testWindowTitle]
+                )]
+            ),
+            auditLog: try AuditLog(path: auditPath),
+            authenticator: AllowPeerAuth(),
+            registry: CapabilityRegistry(providers: [HeadlessStubProvider(), StubTitleProvider()]),
+            sessionProvider: StaticSessionStateProvider(.guiAbsent)
+        )
+        try runtime.start()
+        defer { runtime.stop() }
+
+        let wsResp = try UnixSocketClient.send(
+            request: JanusRequest(
+                requestId: "ws-gui-absent-1",
+                operation: JanusOperation.workspaceRead,
+                params: ["target": "ws-target", "path": "a.txt"]
+            ),
+            socketPath: socketPath
+        )
+        XCTAssertTrue(wsResp.response.ok)
+
+        let titleResp = try UnixSocketClient.send(
+            request: JanusRequest(
+                requestId: "ax-gui-absent-1",
+                operation: JanusOperation.testWindowTitle,
+                params: ["target": "ws-target"]
+            ),
+            socketPath: socketPath
+        )
+        XCTAssertFalse(titleResp.response.ok)
+        XCTAssertEqual(titleResp.response.error?.code, .guiAbsent)
+    }
+
     private func makeShortTempDir() throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("jh-\(UUID().uuidString.prefix(6))")

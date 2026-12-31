@@ -1,8 +1,11 @@
 import Darwin
 import Foundation
+import JanusCapabilityAppleEvents
 import JanusCapabilityAX
 import JanusCapabilityCapture
 import JanusCapabilityIdentity
+import JanusCapabilityInput
+import JanusCapabilityWorkspace
 import JanusHostCore
 import JanusPolicy
 import JanusProtocol
@@ -26,6 +29,7 @@ struct DaemonOptions: Sendable {
     var allowlistPath: String = JanusSocketPath.defaultAllowlistPath
     var auditLogPath: String = JanusSocketPath.defaultAuditLogPath
     var allowAdhocDev: Bool = false
+    var enableSyntheticInput: Bool = false
     var allowedPeerBundles: Set<String> = DaemonOptions.defaultAllowedPeerBundleIDs
 
     static func parse(arguments: [String]) -> DaemonOptions {
@@ -46,6 +50,8 @@ struct DaemonOptions: Sendable {
                 opts.agentAction = .unregister
             case "--allow-adhoc-dev":
                 opts.allowAdhocDev = true
+            case "--enable-synthetic-input":
+                opts.enableSyntheticInput = true
             case "--socket":
                 if i + 1 < arguments.count {
                     opts.socketPath = arguments[i + 1]
@@ -101,11 +107,17 @@ enum RuntimeFactory {
             WindowTitleCapabilityProvider(tracker: tracker),
             AXTreeCapabilityProvider(tracker: tracker),
             CaptureCapabilityProvider(tracker: tracker),
+            AppleEventsCapabilityProvider(),
+            WorkspaceReadCapabilityProvider(),
+            WorkspaceWriteCapabilityProvider(),
+            InputCapabilityProvider(
+                environmentGate: InputEnvironmentGate(flagEnabled: options.enableSyntheticInput)
+            ),
         ]
         let registry = CapabilityRegistry(providers: providers)
 
         return JanusHostRuntime(
-            hostVersion: "0.1.0",
+            hostVersion: JanusVersion.current,
             socketPath: options.socketPath,
             allowlist: allowlist,
             auditLog: auditLog,

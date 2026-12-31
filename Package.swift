@@ -14,9 +14,14 @@ let package = Package(
         .library(name: "JanusCapabilityAX", targets: ["JanusCapabilityAX"]),
         .library(name: "JanusCapabilityIdentity", targets: ["JanusCapabilityIdentity"]),
         .library(name: "JanusCapabilityCapture", targets: ["JanusCapabilityCapture"]),
+        .library(name: "JanusCapabilityAppleEvents", targets: ["JanusCapabilityAppleEvents"]),
+        .library(name: "JanusCapabilityWorkspace", targets: ["JanusCapabilityWorkspace"]),
+        .library(name: "JanusCapabilityInput", targets: ["JanusCapabilityInput"]),
+        .library(name: "JanusLauncherCore", targets: ["JanusLauncherCore"]),
         .executable(name: "JanusHostApp", targets: ["JanusHostApp"]),
         .executable(name: "janus", targets: ["JanusCLI"]),
         .executable(name: "janus-mcp", targets: ["JanusMCP"]),
+        .executable(name: "janus-launcher", targets: ["JanusLauncher"]),
         .executable(name: "JanusTestTargetApp", targets: ["JanusTestTargetApp"]),
     ],
     targets: [
@@ -53,6 +58,22 @@ let package = Package(
             name: "JanusCapabilityCapture",
             dependencies: ["JanusHostCore", "JanusProtocol", "JanusPolicy", "JanusTransport", "JanusCapabilityIdentity"]
         ),
+        .target(
+            name: "JanusCapabilityAppleEvents",
+            dependencies: ["JanusHostCore", "JanusProtocol", "JanusPolicy"]
+        ),
+        .target(
+            name: "JanusCapabilityWorkspace",
+            dependencies: ["JanusHostCore", "JanusProtocol", "JanusPolicy"]
+        ),
+        .target(
+            name: "JanusCapabilityInput",
+            dependencies: ["JanusHostCore", "JanusProtocol", "JanusPolicy"]
+        ),
+        .target(
+            name: "JanusLauncherCore",
+            dependencies: ["JanusProtocol", "JanusPolicy"]
+        ),
 
         // Layer 4 — Thin CLI/MCP adapters & signed SwiftUI host app
         .executableTarget(
@@ -65,6 +86,9 @@ let package = Package(
                 "JanusCapabilityAX",
                 "JanusCapabilityIdentity",
                 "JanusCapabilityCapture",
+                "JanusCapabilityAppleEvents",
+                "JanusCapabilityWorkspace",
+                "JanusCapabilityInput",
             ]
         ),
         .executableTarget(
@@ -74,6 +98,10 @@ let package = Package(
         .executableTarget(
             name: "JanusMCP",
             dependencies: ["JanusProtocol", "JanusTransport"]
+        ),
+        .executableTarget(
+            name: "JanusLauncher",
+            dependencies: ["JanusLauncherCore", "JanusProtocol"]
         ),
 
         // Controllable synthetic test target app (fixture only)
@@ -103,6 +131,22 @@ let package = Package(
         .testTarget(
             name: "JanusMCPTests",
             dependencies: ["JanusProtocol", "JanusPolicy", "JanusTransport", "JanusHostCore", "JanusMCP"]
+        ),
+        .testTarget(
+            name: "JanusAppleEventsTests",
+            dependencies: ["JanusCapabilityAppleEvents", "JanusHostCore", "JanusProtocol", "JanusPolicy"]
+        ),
+        .testTarget(
+            name: "JanusWorkspaceTests",
+            dependencies: ["JanusCapabilityWorkspace", "JanusHostCore", "JanusProtocol", "JanusPolicy"]
+        ),
+        .testTarget(
+            name: "JanusLauncherTests",
+            dependencies: ["JanusLauncherCore", "JanusProtocol", "JanusPolicy"]
+        ),
+        .testTarget(
+            name: "JanusInputTests",
+            dependencies: ["JanusCapabilityInput", "JanusHostCore", "JanusProtocol", "JanusPolicy"]
         ),
     ]
 )

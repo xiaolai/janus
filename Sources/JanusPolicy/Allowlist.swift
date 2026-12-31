@@ -8,6 +8,8 @@ public struct AllowlistTarget: Codable, Sendable, Equatable {
     public let expectedSHA256: String?
     public let allowedOperations: [String]
     public let windowTitleAllowlist: [String]?
+    public let workspaceRoots: [String]?
+    public let allowSyntheticInput: Bool?
 
     public init(
         id: String,
@@ -18,13 +20,17 @@ public struct AllowlistTarget: Codable, Sendable, Equatable {
             JanusOperation.axTree,
             JanusOperation.capture,
         ],
-        windowTitleAllowlist: [String]? = nil
+        windowTitleAllowlist: [String]? = nil,
+        workspaceRoots: [String]? = nil,
+        allowSyntheticInput: Bool? = nil
     ) {
         self.id = id
         self.bundleIdentifier = bundleIdentifier
         self.expectedSHA256 = expectedSHA256
         self.allowedOperations = allowedOperations
         self.windowTitleAllowlist = windowTitleAllowlist
+        self.workspaceRoots = workspaceRoots
+        self.allowSyntheticInput = allowSyntheticInput
     }
 }
 
@@ -34,15 +40,18 @@ public struct AllowlistConfig: Codable, Sendable, Equatable {
     public let version: Int
     public let policyVersion: String
     public let targets: [AllowlistTarget]
+    public let attributionTokens: [AttributionTokenEntry]?
 
     public init(
         version: Int = AllowlistConfig.supportedVersion,
         policyVersion: String = "v1",
-        targets: [AllowlistTarget]
+        targets: [AllowlistTarget],
+        attributionTokens: [AttributionTokenEntry]? = nil
     ) {
         self.version = version
         self.policyVersion = policyVersion
         self.targets = targets
+        self.attributionTokens = attributionTokens
     }
 
     public static let empty = AllowlistConfig(version: supportedVersion, policyVersion: "v1-empty", targets: [])
@@ -194,7 +203,120 @@ public enum AllowlistLoader {
                     }
                 }
             }
+            if let roots = target.workspaceRoots {
+                for root in roots {
+                    guard isAllowedWorkspaceRoot(root) else {
+                        throw AllowlistLoadError.invalidField(name: "target.workspaceRoots", value: "denied_root")
+                    }
+                }
+            }
         }
+        if let tokens = config.attributionTokens {
+            var seenTokenIDs = Set<String>()
+            var seenSHAs = Set<String>()
+            for entry in tokens {
+                guard isSafeToken(entry.tokenId, maxLength: 64) else {
+                    throw AllowlistLoadError.invalidField(name: "attributionTokens.tokenId", value: "invalid_token_id")
+                }
+                guard !seenTokenIDs.contains(entry.tokenId) else {
+                    throw AllowlistLoadError.invalidField(name: "attributionTokens.tokenId", value: "duplicate_token_id")
+                }
+                seenTokenIDs.insert(entry.tokenId)
+
+                guard isLowerHexSHA256(entry.sha256) else {
+                    throw AllowlistLoadError.invalidField(name: "attributionTokens.sha256", value: "invalid_sha256")
+                }
+                guard !seenSHAs.contains(entry.sha256) else {
+                    throw AllowlistLoadError.invalidField(name: "attributionTokens.sha256", value: "duplicate_sha256")
+                }
+                seenSHAs.insert(entry.sha256)
+
+                guard !entry.label.isEmpty,
+                      entry.label.count <= 128,
+                      !entry.label.utf8.contains(0),
+                      entry.label.rangeOfCharacter(from: .controlCharacters) == nil else {
+                    throw AllowlistLoadError.invalidField(name: "attributionTokens.label", value: "invalid_label")
+                }
+                if let ops = entry.allowedOperations {
+                    for op in ops {
+                        guard JanusOperation.allKnown.contains(op), !JanusOperation.controlOperations.contains(op) else {
+                            throw AllowlistLoadError.unknownOperation(op)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static let deniedWorkspaceExactRoots: Set<String> = [
+        "/",
+        "/System",
+        "/Library",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/etc",
+        "/private/etc",
+        "/var",
+        "/private/var",
+        "/dev",
+        "/Volumes",
+    ]
+
+    private static let deniedWorkspacePrefixes: [String] = [
+        "/System/",
+        "/Library/",
+        "/usr/",
+        "/bin/",
+        "/sbin/",
+        "/etc/",
+        "/private/etc/",
+        "/dev/",
+        "/Volumes/",
+    ]
+
+    private static let deniedSensitiveSegments: Set<String> = [
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        "com.apple.TCC",
+    ]
+
+    /// Rejects non-absolute paths, traversal, NUL/control chars, OS system roots, and credential directories.
+    /// Permits real temp paths such as `/var/folders/...` and `/private/var/folders/...` while rejecting `/var` and `/private/var`.
+    public static func isAllowedWorkspaceRoot(_ rawPath: String) -> Bool {
+        guard !rawPath.isEmpty,
+              rawPath.hasPrefix("/"),
+              !rawPath.utf8.contains(0),
+              rawPath.rangeOfCharacter(from: .controlCharacters) == nil else {
+            return false
+        }
+        var normalized = rawPath
+        while normalized.count > 1 && normalized.hasSuffix("/") {
+            normalized.removeLast()
+        }
+        if deniedWorkspaceExactRoots.contains(normalized) {
+            return false
+        }
+        for prefix in deniedWorkspacePrefixes {
+            if normalized.hasPrefix(prefix) {
+                return false
+            }
+        }
+        let segments = normalized.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        if segments.contains("..") || segments.contains(".") {
+            return false
+        }
+        for idx in 0..<segments.count {
+            let seg = segments[idx]
+            if deniedSensitiveSegments.contains(seg) {
+                return false
+            }
+            if seg == "Library", idx + 1 < segments.count, segments[idx + 1] == "Keychains" {
+                return false
+            }
+        }
+        return true
     }
 
     /// Strict `[A-Za-z0-9._-]+` token validator rejecting whitespace, path traversal, NUL, and shell metacharacters.
@@ -215,7 +337,7 @@ public enum AllowlistLoader {
         return true
     }
 
-    private static func isLowerHexSHA256(_ value: String) -> Bool {
+    public static func isLowerHexSHA256(_ value: String) -> Bool {
         guard value.utf8.count == 64 else { return false }
         for byte in value.utf8 {
             let ok = (byte >= 0x30 && byte <= 0x39) || (byte >= 0x61 && byte <= 0x66)

@@ -7,6 +7,10 @@ public enum JanusOperation {
     public static let testWindowTitle = "test_window.title"
     public static let axTree = "ax.tree"
     public static let capture = "capture"
+    public static let appleEventsQuery = "apple_events.query"
+    public static let workspaceRead = "workspace.read"
+    public static let workspaceWrite = "workspace.write"
+    public static let inputSend = "input.send"
 
     public static let allKnown: Set<String> = [
         health,
@@ -14,6 +18,10 @@ public enum JanusOperation {
         testWindowTitle,
         axTree,
         capture,
+        appleEventsQuery,
+        workspaceRead,
+        workspaceWrite,
+        inputSend,
     ]
 
     public static let controlOperations: Set<String> = [
@@ -26,6 +34,10 @@ public enum JanusOperation {
         case health: return 0
         case capabilitiesList: return 1
         case testWindowTitle: return 2
+        case appleEventsQuery: return 2
+        case workspaceRead: return 2
+        case workspaceWrite: return 2
+        case inputSend: return 2
         case axTree: return 3
         case capture: return 4
         default: return 5
@@ -46,19 +58,22 @@ public struct JanusRequest: Codable, Sendable, Equatable {
     public let operation: String
     public let deadlineMs: Int
     public let params: [String: String]?
+    public let attributionToken: String?
 
     public init(
         version: Int = JanusProtocolConstants.wireVersion,
         requestId: String = UUID().uuidString,
         operation: String,
         deadlineMs: Int = JanusProtocolConstants.defaultDeadlineMs,
-        params: [String: String]? = nil
+        params: [String: String]? = nil,
+        attributionToken: String? = nil
     ) {
         self.version = version
         self.requestId = requestId
         self.operation = operation
         self.deadlineMs = deadlineMs
         self.params = params
+        self.attributionToken = attributionToken
     }
 }
 
@@ -306,6 +321,82 @@ public struct CaptureResult: Codable, Sendable, Equatable {
     }
 }
 
+public struct AppleEventsQueryResult: Codable, Sendable, Equatable {
+    public let targetId: String
+    public let queryId: String
+    public let value: String
+    public let cached: Bool
+
+    public init(
+        targetId: String,
+        queryId: String,
+        value: String,
+        cached: Bool
+    ) {
+        self.targetId = targetId
+        self.queryId = queryId
+        self.value = value
+        self.cached = cached
+    }
+}
+
+public struct WorkspaceReadResult: Codable, Sendable, Equatable {
+    public let targetId: String
+    public let relativePath: String
+    public let bytes: Int
+    public let sha256: String
+    public let contentBase64: String
+
+    public init(
+        targetId: String,
+        relativePath: String,
+        bytes: Int,
+        sha256: String,
+        contentBase64: String
+    ) {
+        self.targetId = targetId
+        self.relativePath = relativePath
+        self.bytes = bytes
+        self.sha256 = sha256
+        self.contentBase64 = contentBase64
+    }
+}
+
+public struct WorkspaceWriteResult: Codable, Sendable, Equatable {
+    public let targetId: String
+    public let relativePath: String
+    public let bytes: Int
+    public let sha256: String
+
+    public init(
+        targetId: String,
+        relativePath: String,
+        bytes: Int,
+        sha256: String
+    ) {
+        self.targetId = targetId
+        self.relativePath = relativePath
+        self.bytes = bytes
+        self.sha256 = sha256
+    }
+}
+
+public struct InputSendResult: Codable, Sendable, Equatable {
+    public let targetId: String
+    public let action: String
+    public let eventsSent: Int
+
+    public init(
+        targetId: String,
+        action: String,
+        eventsSent: Int
+    ) {
+        self.targetId = targetId
+        self.action = action
+        self.eventsSent = eventsSent
+    }
+}
+
 public enum JanusPayload: Codable, Sendable, Equatable {
     case health(HealthReport)
     case capabilities([CapabilityDescriptor])
@@ -313,6 +404,10 @@ public enum JanusPayload: Codable, Sendable, Equatable {
     case windowTitle(WindowTitleResult)
     case axTree(AXTreeNode)
     case capture(CaptureResult)
+    case appleEventsQuery(AppleEventsQueryResult)
+    case workspaceRead(WorkspaceReadResult)
+    case workspaceWrite(WorkspaceWriteResult)
+    case inputSend(InputSendResult)
 
     private enum CodingKeys: String, CodingKey {
         case type
@@ -326,6 +421,10 @@ public enum JanusPayload: Codable, Sendable, Equatable {
         case windowTitle = "window_title"
         case axTree = "ax_tree"
         case capture
+        case appleEventsQuery = "apple_events_query"
+        case workspaceRead = "workspace_read"
+        case workspaceWrite = "workspace_write"
+        case inputSend = "input_send"
     }
 
     public init(from decoder: Decoder) throws {
@@ -344,6 +443,14 @@ public enum JanusPayload: Codable, Sendable, Equatable {
             self = .axTree(try container.decode(AXTreeNode.self, forKey: .value))
         case .capture:
             self = .capture(try container.decode(CaptureResult.self, forKey: .value))
+        case .appleEventsQuery:
+            self = .appleEventsQuery(try container.decode(AppleEventsQueryResult.self, forKey: .value))
+        case .workspaceRead:
+            self = .workspaceRead(try container.decode(WorkspaceReadResult.self, forKey: .value))
+        case .workspaceWrite:
+            self = .workspaceWrite(try container.decode(WorkspaceWriteResult.self, forKey: .value))
+        case .inputSend:
+            self = .inputSend(try container.decode(InputSendResult.self, forKey: .value))
         }
     }
 
@@ -367,6 +474,18 @@ public enum JanusPayload: Codable, Sendable, Equatable {
             try container.encode(node, forKey: .value)
         case .capture(let result):
             try container.encode(Kind.capture, forKey: .type)
+            try container.encode(result, forKey: .value)
+        case .appleEventsQuery(let result):
+            try container.encode(Kind.appleEventsQuery, forKey: .type)
+            try container.encode(result, forKey: .value)
+        case .workspaceRead(let result):
+            try container.encode(Kind.workspaceRead, forKey: .type)
+            try container.encode(result, forKey: .value)
+        case .workspaceWrite(let result):
+            try container.encode(Kind.workspaceWrite, forKey: .type)
+            try container.encode(result, forKey: .value)
+        case .inputSend(let result):
+            try container.encode(Kind.inputSend, forKey: .type)
             try container.encode(result, forKey: .value)
         }
     }
