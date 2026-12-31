@@ -4,10 +4,11 @@ set -euo pipefail
 DIST_DIR="dist"
 OUT_RECEIPT=""
 ALLOW_ADHOC_DEV=0
+COMMIT_SHA=""
 
 usage() {
   cat <<'USAGE'
-Usage: acceptance-gui-launchd.sh [--dist <path>] [--output <receipt.json>] [--allow-adhoc-dev]
+Usage: acceptance-gui-launchd.sh [--dist <path>] [--output <receipt.json>] [--commit-sha <sha>] [--allow-adhoc-dev]
 USAGE
 }
 
@@ -21,6 +22,11 @@ while [[ $# -gt 0 ]]; do
     --output)
       [[ $# -ge 2 ]] || { echo "error: --output requires a value" >&2; exit 2; }
       OUT_RECEIPT="$2"
+      shift 2
+      ;;
+    --commit-sha)
+      [[ $# -ge 2 ]] || { echo "error: --commit-sha requires a value" >&2; exit 2; }
+      COMMIT_SHA="$2"
       shift 2
       ;;
     --allow-adhoc-dev)
@@ -208,7 +214,9 @@ if [[ "${READY}" -ne 1 ]]; then
   exit 1
 fi
 
-COMMIT_SHA="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
+if [[ -z "${COMMIT_SHA}" ]]; then
+  COMMIT_SHA="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
+fi
 OS_VERSION="$(sw_vers -productVersion 2>/dev/null || echo unknown)"
 OS_BUILD="$(sw_vers -buildVersion 2>/dev/null || echo unknown)"
 
@@ -326,12 +334,17 @@ except Exception:
 
 btm_present = False
 btm_entries = None
+btm_rc = None
+btm_timed_out = False
 try:
     btm = subprocess.run(["sfltool", "dumpbtm"], capture_output=True, text=True, timeout=10.0)
+    btm_rc = btm.returncode
     if btm.returncode == 0:
         lines = btm.stdout.splitlines()
         btm_entries = len(lines)
         btm_present = any("com.lixiaolai.janus.host" in line for line in lines)
+except subprocess.TimeoutExpired:
+    btm_timed_out = True
 except Exception:
     pass
 
@@ -343,6 +356,8 @@ checks["01_launchd_registration"] = {
     "agent_status": (agent_status or {}).get("status"),
     "agent_supported": (agent_status or {}).get("supported"),
     "btm_lines": btm_entries,
+    "btm_rc": btm_rc,
+    "btm_timed_out": btm_timed_out,
     "btm_janus_present": btm_present,
 }
 if not ok_1:
@@ -366,18 +381,21 @@ checks["02_health"] = {
 if not ok_2:
     failures.append(f"02_health failed: rc={rc}")
 
-# 3. Scenario 1: Ungranted TCC Proof (PERMISSION_REQUIRED + AUTHREQ_PROMPTING == 0)
+# 3. Scenario 1: Ungranted TCC Proof (PERMISSION_REQUIRED + /usr/bin/log rc==0 + AUTHREQ_PROMPTING == 0)
 prompting_hits = None
+log_rc = None
+log_timed_out = False
 if ax_state != "granted":
     rc3, data3, ms3 = run_cli(["call", "test_window.title", "--target", "test_window", "--socket", sock_path], timeout=6.0)
     err_code3 = ((data3 or {}).get("error") or {}).get("code") if isinstance(data3, dict) else None
     try:
         log_proc = subprocess.run(
-            ["log", "show", "--last", "2m", "--style", "compact", "--predicate", 'subsystem == "com.apple.TCC"'],
+            ["/usr/bin/log", "show", "--last", "2m", "--style", "compact", "--predicate", 'subsystem == "com.apple.TCC"'],
             capture_output=True,
             text=True,
             timeout=15.0,
         )
+        log_rc = log_proc.returncode
         if log_proc.returncode == 0:
             prompting_hits = sum(
                 1
@@ -385,19 +403,26 @@ if ax_state != "granted":
                 if "AUTHREQ_PROMPTING" in line
                 and ("com.lixiaolai.janus.host" in line or "JanusHostApp" in line)
             )
+    except subprocess.TimeoutExpired:
+        log_timed_out = True
     except Exception:
         prompting_hits = None
-    ok_3 = rc3 == 11 and err_code3 == "PERMISSION_REQUIRED" and prompting_hits in (0, None)
+    log_readable = log_rc == 0 and prompting_hits is not None
+    ok_3 = rc3 == 11 and err_code3 == "PERMISSION_REQUIRED" and log_readable and prompting_hits == 0
     checks["03_ungranted_tcc_proof"] = {
         "passed": ok_3,
         "rc": rc3,
         "error_code": err_code3,
         "authreq_prompting_count": prompting_hits,
-        "tcc_log_readable": prompting_hits is not None,
+        "tcc_log_rc": log_rc,
+        "tcc_log_timed_out": log_timed_out,
+        "tcc_log_readable": log_readable,
         "latency_ms": ms3,
     }
     if not ok_3:
-        failures.append(f"03_ungranted_tcc_proof failed: rc={rc3} err={err_code3} prompts={prompting_hits}")
+        failures.append(
+            f"03_ungranted_tcc_proof failed: rc={rc3} err={err_code3} log_rc={log_rc} timed_out={log_timed_out} prompts={prompting_hits}"
+        )
 else:
     checks["03_ungranted_tcc_proof"] = {
         "passed": True,

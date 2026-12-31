@@ -5,10 +5,11 @@ BASE_VM="legio-golden-macos27"
 DIST_DIR="dist"
 OUT_RECEIPT=""
 VM_USER=""
+COMMIT_SHA=""
 
 usage() {
   cat <<'USAGE'
-Usage: tart-ci.sh [--base-vm <name>] [--dist <path>] [--output <receipt.json>] [--user <vm_user>]
+Usage: tart-ci.sh [--base-vm <name>] [--dist <path>] [--output <receipt.json>] [--commit-sha <sha>] [--user <vm_user>]
 USAGE
 }
 
@@ -27,6 +28,11 @@ while [[ $# -gt 0 ]]; do
     --output)
       [[ $# -ge 2 ]] || { echo "error: --output requires a value" >&2; exit 2; }
       OUT_RECEIPT="$2"
+      shift 2
+      ;;
+    --commit-sha)
+      [[ $# -ge 2 ]] || { echo "error: --commit-sha requires a value" >&2; exit 2; }
+      COMMIT_SHA="$2"
       shift 2
       ;;
     --user)
@@ -65,6 +71,9 @@ CI_EXIT=0
 
 cleanup() {
   set +e
+  if [[ -n "${GUEST_SCRIPT_FILE:-}" && -f "${GUEST_SCRIPT_FILE}" ]]; then
+    rm -f "${GUEST_SCRIPT_FILE}"
+  fi
   if [[ "${VM_CLONED}" -eq 1 ]]; then
     tart stop "${VM_NAME}" >/dev/null 2>&1 || true
     if [[ -n "${TART_PID}" ]]; then
@@ -99,23 +108,40 @@ if [[ "${READY}" -ne 1 ]]; then
   exit 1
 fi
 
-COMMIT_SHA="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
-KEYCHAIN_SUPPLIED=0
-if [[ -n "${JANUS_VM_KEYCHAIN_PASS:-}" ]]; then
-  KEYCHAIN_SUPPLIED=1
+if [[ -z "${COMMIT_SHA}" ]]; then
+  COMMIT_SHA="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
 fi
 
-set +e
-GUEST_JSON="$(
-  {
-    if [[ "${KEYCHAIN_SUPPLIED}" -eq 1 ]]; then
-      printf '%s\n' "${JANUS_VM_KEYCHAIN_PASS}"
-    else
-      printf '\n'
-    fi
-    cat <<'GUEST_SCRIPT'
+KC_FILE_PATH=""
+if [[ -n "${JANUS_VM_KEYCHAIN_PASS:-}" ]]; then
+  KC_WRITER='import os, sys, tempfile
+base = os.path.join(os.path.expanduser("~"), "Library", "Application Support", "Janus")
+os.makedirs(base, mode=0o700, exist_ok=True)
+os.chmod(base, 0o700)
+fd, path = tempfile.mkstemp(prefix=".kc.", dir=base)
+try:
+    os.fchmod(fd, 0o600)
+    data = sys.stdin.buffer.read()
+    os.write(fd, data)
+finally:
+    os.close(fd)
+print(path)'
+  if [[ -n "${VM_USER}" ]]; then
+    KC_FILE_PATH="$(printf '%s' "${JANUS_VM_KEYCHAIN_PASS}" | tart exec -i "${VM_NAME}" sudo -H -u "${VM_USER}" python3 -c "${KC_WRITER}")"
+  else
+    KC_FILE_PATH="$(printf '%s' "${JANUS_VM_KEYCHAIN_PASS}" | tart exec -i "${VM_NAME}" python3 -c "${KC_WRITER}")"
+  fi
+fi
+
+GUEST_SCRIPT_FILE="$(mktemp "${TMPDIR:-/tmp}/janus-tart-guest.XXXXXX")"
+cat > "${GUEST_SCRIPT_FILE}" <<'GUEST_SCRIPT'
 set -euo pipefail
-IFS= read -r KEYCHAIN_PASS || true
+KC_FILE="${1:-}"
+KEYCHAIN_PASS=""
+if [[ -n "${KC_FILE}" && -f "${KC_FILE}" ]]; then
+  KEYCHAIN_PASS="$(cat "${KC_FILE}")"
+  rm -f "${KC_FILE}"
+fi
 
 STAGE_BASE="${HOME}/Library/Application Support/Janus"
 mkdir -p "${STAGE_BASE}"
@@ -128,6 +154,9 @@ LABEL="com.lixiaolai.janus.host.ci.$$"
 LOADED=0
 cleanup_guest() {
   set +e
+  if [[ -n "${KC_FILE:-}" && -f "${KC_FILE}" ]]; then
+    rm -f "${KC_FILE}"
+  fi
   if [[ "${LOADED}" -eq 1 ]]; then
     launchctl bootout "gui/${UID_VAL}/${LABEL}" >/dev/null 2>&1 || true
   fi
@@ -233,8 +262,10 @@ UNGRANTED_OK=0
 MCP_OK=0
 PEER_REJECT_OK=0
 ROLLBACK_OK=0
-AUTHREQ_PROMPTS=-1
-BTM_LINES=-1
+TCC_LOG_RC=""
+TCC_LOG_TIMED_OUT="false"
+AUTHREQ_PROMPTS=""
+BTM_JSON='{"lines":null,"rc":null,"timed_out":false,"janus_present":false}'
 
 if [[ "${AQUA_OK}" -eq 1 ]]; then
   SOCK_PATH="${WORK_DIR}/c.sock"
@@ -294,16 +325,58 @@ PY
     fi
   fi
 
-  BTM_LINES="$(sfltool dumpbtm 2>/dev/null | wc -l | tr -d ' ' || echo -1)"
-  LOG_TEXT="$(log show --last 2m --style compact --predicate 'subsystem == "com.apple.TCC" || subsystem == "com.apple.backgroundtaskmanagement"' 2>/dev/null || true)"
-  AUTHREQ_PROMPTS="$(printf '%s\n' "${LOG_TEXT}" | python3 -c 'import sys; print(sum(1 for l in sys.stdin if "AUTHREQ_PROMPTING" in l and ("com.lixiaolai.janus.host" in l or "JanusHostApp" in l)))')"
+  BTM_JSON="$(python3 - <<'PY'
+import json, subprocess
+res = {"lines": None, "rc": None, "timed_out": False, "janus_present": False}
+try:
+    p = subprocess.run(["sfltool", "dumpbtm"], capture_output=True, text=True, timeout=10.0)
+    res["rc"] = p.returncode
+    if p.returncode == 0:
+        lines = p.stdout.splitlines()
+        res["lines"] = len(lines)
+        res["janus_present"] = any("com.lixiaolai.janus.host" in line for line in lines)
+except subprocess.TimeoutExpired:
+    res["timed_out"] = True
+except Exception:
+    pass
+print(json.dumps(res))
+PY
+)"
+  TCC_JSON="$(python3 - <<'PY'
+import json, subprocess
+res = {"rc": None, "timed_out": False, "prompts": None}
+try:
+    p = subprocess.run(
+        ["/usr/bin/log", "show", "--last", "2m", "--style", "compact", "--predicate", 'subsystem == "com.apple.TCC" || subsystem == "com.apple.backgroundtaskmanagement"'],
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+    )
+    res["rc"] = p.returncode
+    if p.returncode == 0:
+        res["prompts"] = sum(
+            1
+            for line in p.stdout.splitlines()
+            if "AUTHREQ_PROMPTING" in line
+            and ("com.lixiaolai.janus.host" in line or "JanusHostApp" in line)
+        )
+except subprocess.TimeoutExpired:
+    res["timed_out"] = True
+except Exception:
+    pass
+print(json.dumps(res))
+PY
+)"
+  TCC_LOG_RC="$(printf '%s' "${TCC_JSON}" | python3 -c 'import json, sys; v=json.load(sys.stdin)["rc"]; print("" if v is None else v)')"
+  TCC_LOG_TIMED_OUT="$(printf '%s' "${TCC_JSON}" | python3 -c 'import json, sys; print("true" if json.load(sys.stdin)["timed_out"] else "false")')"
+  AUTHREQ_PROMPTS="$(printf '%s' "${TCC_JSON}" | python3 -c 'import json, sys; v=json.load(sys.stdin)["prompts"]; print("" if v is None else v)')"
 
   if [[ "${HEALTH_OK}" -eq 1 ]]; then
     set +e
     CALL_OUT="$("${CLI_BIN}" call test_window.title --target test_window --socket "${SOCK_PATH}" 2>/dev/null)"
     CALL_RC=$?
     set -e
-    if [[ "${CALL_RC}" -eq 11 ]] && printf '%s' "${CALL_OUT}" | grep -q "PERMISSION_REQUIRED" && [[ "${AUTHREQ_PROMPTS}" -eq 0 ]]; then
+    if [[ "${CALL_RC}" -eq 11 ]] && printf '%s' "${CALL_OUT}" | grep -q "PERMISSION_REQUIRED" && [[ "${TCC_LOG_RC}" == "0" ]] && [[ "${AUTHREQ_PROMPTS}" == "0" ]]; then
       UNGRANTED_OK=1
     fi
 
@@ -397,16 +470,24 @@ python3 - \
   "${PEER_REJECT_OK}" \
   "${ROLLBACK_OK}" \
   "${AUTHREQ_PROMPTS}" \
-  "${BTM_LINES}" <<'PY'
+  "${TCC_LOG_RC}" \
+  "${TCC_LOG_TIMED_OUT}" \
+  "${BTM_JSON}" <<'PY'
 import json, sys
 (
     os_ver, os_build, kc, cs_ok, agent_raw, aqua_ok, g_ok, g_ver,
-    lc_ok, h_ok, ug_ok, mcp_ok, peer_ok, rb_ok, prompts, btm_lines
-) = sys.argv[1:17]
+    lc_ok, h_ok, ug_ok, mcp_ok, peer_ok, rb_ok, prompts, tcc_rc, tcc_to, btm_raw
+) = sys.argv[1:19]
 try:
     agent_obj = json.loads(agent_raw)
 except Exception:
     agent_obj = {}
+try:
+    btm_obj = json.loads(btm_raw)
+except Exception:
+    btm_obj = {"lines": None, "rc": None, "timed_out": False, "janus_present": False}
+tcc_rc_val = int(tcc_rc) if tcc_rc != "" else None
+prompts_val = int(prompts) if prompts != "" else None
 out = {
     "os_version": os_ver,
     "os_build": os_build,
@@ -421,8 +502,14 @@ out = {
     "launchd_running": lc_ok == "1",
     "health_ok": h_ok == "1",
     "ungranted_permission_required_ok": ug_ok == "1",
-    "authreq_prompting_count": int(prompts) if int(prompts) >= 0 else None,
-    "btm_lines": int(btm_lines) if int(btm_lines) >= 0 else None,
+    "authreq_prompting_count": prompts_val,
+    "tcc_log_rc": tcc_rc_val,
+    "tcc_log_timed_out": tcc_to == "true",
+    "tcc_log_readable": tcc_rc_val == 0 and prompts_val is not None,
+    "btm_lines": btm_obj.get("lines"),
+    "btm_rc": btm_obj.get("rc"),
+    "btm_timed_out": bool(btm_obj.get("timed_out")),
+    "btm_janus_present": bool(btm_obj.get("janus_present")),
     "mcp_parity_ok": mcp_ok == "1",
     "peer_rejected_ok": peer_ok == "1",
     "rollback_host_unavailable_ok": rb_ok == "1",
@@ -430,16 +517,17 @@ out = {
 print(json.dumps(out))
 PY
 GUEST_SCRIPT
-  } | {
-    if [[ -n "${VM_USER}" ]]; then
-      tart exec -i "${VM_NAME}" sudo -H -u "${VM_USER}" bash -s
-    else
-      tart exec -i "${VM_NAME}" bash -s
-    fi
-  }
-)"
+
+set +e
+if [[ -n "${VM_USER}" ]]; then
+  GUEST_JSON="$(tart exec -i "${VM_NAME}" sudo -H -u "${VM_USER}" bash -s -- "${KC_FILE_PATH}" < "${GUEST_SCRIPT_FILE}")"
+else
+  GUEST_JSON="$(tart exec -i "${VM_NAME}" bash -s -- "${KC_FILE_PATH}" < "${GUEST_SCRIPT_FILE}")"
+fi
 CI_EXIT=$?
 set -e
+rm -f "${GUEST_SCRIPT_FILE}"
+GUEST_SCRIPT_FILE=""
 
 # Stop and delete VM now so receipt verifies tart list no longer contains it.
 tart stop "${VM_NAME}" >/dev/null 2>&1 || true
