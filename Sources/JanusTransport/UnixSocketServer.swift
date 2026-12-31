@@ -17,6 +17,7 @@ public enum UnixSocketServerError: Error, Sendable, Equatable {
     case directoryInsecure
     case symlinkForbidden
     case socketPathOccupied
+    case hostAlreadyRunning
     case syscallFailed(name: String, errno: Int32)
 }
 
@@ -37,6 +38,10 @@ public final class UnixSocketServer: @unchecked Sendable {
     private let allowTemporaryPathOverride: Bool
 
     private let stateLock = NSLock()
+    private var lockFD: Int32 = -1
+    private var lockFilePath: String = ""
+    private var lockInode: ino_t = 0
+    private var lockDevice: dev_t = 0
     private var listenFD: Int32 = -1
     private var wakeReadFD: Int32 = -1
     private var wakeWriteFD: Int32 = -1
@@ -112,6 +117,17 @@ public final class UnixSocketServer: @unchecked Sendable {
         try stateLock.withLock {
             guard !isRunning else { return }
             try ensureSecureParentDirectory(for: validatedPath)
+
+            // Acquire non-blocking exclusive flock on sibling lockfile BEFORE touching any existing socket.
+            let candidateLockPath = "\(validatedPath).lock"
+            let acquiredLock = try acquireSingletonLock(at: candidateLockPath)
+            var keepLock = false
+            defer {
+                if !keepLock {
+                    releaseSingletonLock(fd: acquiredLock.fd)
+                }
+            }
+
             try prepareUnoccupiedSocketPath(validatedPath)
 
             let fd = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -164,10 +180,15 @@ public final class UnixSocketServer: @unchecked Sendable {
             _ = fcntl(wakePipe[0], F_SETFL, O_NONBLOCK)
             _ = fcntl(wakePipe[1], F_SETFL, O_NONBLOCK)
 
+            self.lockFD = acquiredLock.fd
+            self.lockFilePath = candidateLockPath
+            self.lockInode = acquiredLock.inode
+            self.lockDevice = acquiredLock.device
             self.listenFD = fd
             self.wakeReadFD = wakePipe[0]
             self.wakeWriteFD = wakePipe[1]
             self.isRunning = true
+            keepLock = true
 
             acceptGroup.enter()
             let capturedListen = fd
@@ -180,8 +201,23 @@ public final class UnixSocketServer: @unchecked Sendable {
     }
 
     public func stop() {
-        let fds: (listen: Int32, wakeRead: Int32, wakeWrite: Int32, inode: ino_t, dev: dev_t, wasRunning: Bool) = stateLock.withLock {
-            let tuple = (listenFD, wakeReadFD, wakeWriteFD, socketInode, socketDevice, isRunning)
+        let fds: (
+            lock: Int32,
+            lockPath: String,
+            lockInode: ino_t,
+            lockDev: dev_t,
+            listen: Int32,
+            wakeRead: Int32,
+            wakeWrite: Int32,
+            inode: ino_t,
+            dev: dev_t,
+            wasRunning: Bool
+        ) = stateLock.withLock {
+            let tuple = (lockFD, lockFilePath, lockInode, lockDevice, listenFD, wakeReadFD, wakeWriteFD, socketInode, socketDevice, isRunning)
+            lockFD = -1
+            lockFilePath = ""
+            lockInode = 0
+            lockDevice = 0
             listenFD = -1
             wakeReadFD = -1
             wakeWriteFD = -1
@@ -209,6 +245,9 @@ public final class UnixSocketServer: @unchecked Sendable {
             && st.st_ino == fds.inode
             && st.st_dev == fds.dev {
             _ = unlink(socketPath)
+        }
+        if fds.lock >= 0 {
+            releaseSingletonLock(fd: fds.lock)
         }
     }
 
@@ -420,6 +459,54 @@ public final class UnixSocketServer: @unchecked Sendable {
         guard st.st_uid == getuid(), (st.st_mode & 0o077) == 0 else {
             throw UnixSocketServerError.directoryInsecure
         }
+    }
+
+    private func acquireSingletonLock(at path: String) throws -> (fd: Int32, inode: ino_t, device: dev_t) {
+        // Never unlink lockfiles; verify fstat(fd) matches lstat(path) after flock to prevent inode races.
+        for _ in 0..<3 {
+            let fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0 else {
+                let err = errno
+                if err == ELOOP {
+                    throw UnixSocketServerError.symlinkForbidden
+                }
+                throw UnixSocketServerError.syscallFailed(name: "open_lock", errno: err)
+            }
+            var st = stat()
+            guard fstat(fd, &st) == 0 else {
+                let err = errno
+                close(fd)
+                throw UnixSocketServerError.syscallFailed(name: "fstat_lock", errno: err)
+            }
+            guard (st.st_mode & S_IFMT) == S_IFREG, st.st_uid == getuid() else {
+                close(fd)
+                throw UnixSocketServerError.directoryInsecure
+            }
+            _ = fchmod(fd, 0o600)
+            if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+                let err = errno
+                close(fd)
+                if err == EWOULDBLOCK || err == EAGAIN {
+                    throw UnixSocketServerError.hostAlreadyRunning
+                }
+                throw UnixSocketServerError.syscallFailed(name: "flock", errno: err)
+            }
+            var lst = stat()
+            if lstat(path, &lst) == 0
+                && (lst.st_mode & S_IFMT) == S_IFREG
+                && lst.st_ino == st.st_ino
+                && lst.st_dev == st.st_dev {
+                return (fd: fd, inode: st.st_ino, device: st.st_dev)
+            }
+            _ = flock(fd, LOCK_UN)
+            close(fd)
+        }
+        throw UnixSocketServerError.hostAlreadyRunning
+    }
+
+    private func releaseSingletonLock(fd: Int32) {
+        _ = flock(fd, LOCK_UN)
+        close(fd)
     }
 
     private func prepareUnoccupiedSocketPath(_ path: String) throws {

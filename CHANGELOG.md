@@ -2,6 +2,22 @@
 
 All notable changes to **Janus** are documented in this file.
 
+## [0.3.0] - 2026-12-31
+
+Policy isolation, workspace/input/socket/launcher hardening, CLI onboarding, MCP capture parity, and native `JanusHost.app` UX polish.
+
+### Added
+- **Expanded Rattle T2 proof & `opKind` `0..11` (`verification/policy`, `JanusProtocol`, `JanusPolicy`):** Formally proved headless `workspace.list` / `workspace.stat` alongside `windows.list` (`windowId`, `title`, `bounds`, `isOnScreen`) and `AXTreeNode.ref` (`0/1/2`) with 0-divergence replay and 100% mutant kill.
+- **Socket singleton & live policy reload (`JanusTransport`, `JanusHostRuntime`):** Non-blocking exclusive `flock(LOCK_EX | LOCK_NB)` on sibling `"\(socketPath).lock"` preventing dual-instance socket hijacking, thread-safe `reloadAllowlist(from:)` / `replaceAllowlist(_:)`, and `HealthReport.targetIds`.
+- **CLI onboarding & capture delivery (`janus`, `janus-mcp`, `janus-launcher`):** Added `janus --help`, `janus allowlist init|add|check`, upgraded `janus doctor`, `janus call capture --out <path>` (`0600` atomic PNG write), MCP `image` content block delivery + `--attribution-token-env`, and `janus-launcher check|list`.
+- **Pure SwiftUI `MenuBarExtra` & `SettingsView` (`JanusHostApp`):** Added `MenuBarExtra("Janus", systemImage: "lock.shield.fill")` with live status, **Reload Policy**, **LaunchAgent Status**, **Check for Updates…**, **Quit Janus**, and GUI `SIGTERM` clean socket shutdown; added starter `0600` allowlist creation, **Add Target…** sheet, all 4 TCC System Settings deep-links, `SMAppService` Register/Unregister/Login Items UI, and KVO-synced Sparkle `automaticallyChecksForUpdates` with `launchd` auto-start guard.
+- **Native app icon & verification (`Packaging`, `scripts/verify.sh`):** Added geometric shield/keyhole `Packaging/Resources/JanusHost.icns`, `CFBundleIconFile`, Sparkle plist + `0.3.0`/`4` parity checks, `OSAKit|CoreGraphics` linkage guards, updated launcher plist default (`/opt/homebrew/bin/janus-launcher`), hardened `rollback.sh`, and expanded `tart-ci.sh` / `acceptance-gui-launchd.sh` checks.
+
+### Changed & Hardened
+- **Per-target/operation blast-radius isolation:** Scoped `CircuitBreakerRegistry` and `PerPIDWorkerPool` keys to `"\(targetID)::\(operation)"`, surfaced `"per_target"` status for `AppleEventsCapabilityProvider`, and removed `effectiveSession`/`effectiveTCC` bypasses.
+- **Workspace, synthetic input & launcher security:** Added case-insensitive `.env`/`.env.*`/`.git`/`.kube`/`.docker`/`.netrc`/`Library/Application Support/Janus` denials, `st_nlink > 1` & `st_dev` checks on `workspace.write`, target frontmost window-bounds binding + `scroll`/named keys on `input.send`, and full ancestor directory permission validation in `LauncherEngine`.
+- **Version bump:** Updated `VERSION`, `JanusVersion.current`, and `Packaging/Info.plist` to `0.3.0` (build `4`).
+
 ## [0.2.1] - 2026-12-31
 
 Sparkle `2.11.0` auto-update, notarized DMG & signed appcast release pipeline, and Homebrew Cask packaging.

@@ -102,7 +102,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "JanusCLI",
-            dependencies: ["JanusProtocol", "JanusTransport"]
+            dependencies: ["JanusProtocol", "JanusPolicy", "JanusTransport"]
         ),
         .executableTarget(
             name: "JanusMCP",

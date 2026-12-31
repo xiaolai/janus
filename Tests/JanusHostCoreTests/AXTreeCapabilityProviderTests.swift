@@ -347,13 +347,13 @@ final class AXTreeCapabilityProviderTests: XCTestCase {
             gate.signal()
             XCTAssertEqual(lateDiscardSem.wait(timeout: .now() + .seconds(2)), .success)
             let waitDeadline = Date().addingTimeInterval(1.0)
-            while workerPool.isInFlight(targetID: "hung-ax") && Date() < waitDeadline {
+            while workerPool.isInFlight(targetID: "hung-ax", operation: JanusOperation.axTree) && Date() < waitDeadline {
                 usleep(2_000)
             }
-            XCTAssertFalse(workerPool.isInFlight(targetID: "hung-ax"))
+            XCTAssertFalse(workerPool.isInFlight(targetID: "hung-ax", operation: JanusOperation.axTree))
         }
 
-        XCTAssertEqual(breakerRegistry.openBreakers(), ["hung-ax"])
+        XCTAssertEqual(breakerRegistry.openBreakers(), ["hung-ax::ax.tree"])
         XCTAssertEqual(workerPool.lateDiscardCount(), 3)
 
         let fastFail = try UnixSocketClient.send(
@@ -377,7 +377,7 @@ final class AXTreeCapabilityProviderTests: XCTestCase {
         XCTAssertTrue(health.response.ok)
         if case .health(let report) = health.response.payload {
             XCTAssertEqual(report.status, "degraded")
-            XCTAssertEqual(report.openBreakers, ["hung-ax"])
+            XCTAssertEqual(report.openBreakers, ["hung-ax::ax.tree"])
         } else {
             XCTFail("Expected health report")
         }
@@ -393,5 +393,111 @@ final class AXTreeCapabilityProviderTests: XCTestCase {
         let disabled = AXHelpers.mapAXError(.apiDisabled, context: "role")
         XCTAssertEqual(disabled.error.code, .permissionRequired)
         XCTAssertFalse(disabled.isHangFailure)
+    }
+
+    func testInspectActiveSheetCorePropagatesCannotCompleteDeadlineAndNodeBudget() throws {
+        // 1. .cannotComplete propagates as TARGET_DEGRADED with isHangFailure = true.
+        var rem1 = 10
+        let cannotCompleteOps = AXHelpers.SheetProbeOps(
+            role: { ("AXWindow", .success) },
+            sheetsCount: { (false, .cannotComplete) },
+            childRoles: { ([], .success) },
+            sheetPID: { (nil, .success) },
+            sheetTitle: { (nil, .success) }
+        )
+        XCTAssertThrowsError(try AXHelpers.inspectActiveSheetCore(ops: cannotCompleteOps, remainingNodes: &rem1, deadline: nil)) { err in
+            let capErr = err as? CapabilityError
+            XCTAssertEqual(capErr?.error.code, .targetDegraded)
+            XCTAssertEqual(capErr?.error.detailCode, "ax_cannot_complete_sheets")
+            XCTAssertEqual(capErr?.isHangFailure, true)
+        }
+
+        // 2. Expired deadline throws DEADLINE_EXCEEDED with isHangFailure = true.
+        var rem2 = 10
+        let okOps = AXHelpers.SheetProbeOps(
+            role: { ("AXWindow", .success) },
+            sheetsCount: { (false, .success) },
+            childRoles: { ([("AXSheet", .success)], .success) },
+            sheetPID: { (123, .success) },
+            sheetTitle: { ("Save", .success) }
+        )
+        let start = DispatchTime.now()
+        XCTAssertThrowsError(try AXHelpers.inspectActiveSheetCore(
+            ops: okOps,
+            remainingNodes: &rem2,
+            deadline: start,
+            now: { start + .milliseconds(5) }
+        )) { err in
+            let capErr = err as? CapabilityError
+            XCTAssertEqual(capErr?.error.code, .deadlineExceeded)
+            XCTAssertEqual(capErr?.isHangFailure, true)
+        }
+
+        // 3. Node budget caps child inspection before reaching later AXSheet child.
+        var rem3 = 2
+        let budgetOps = AXHelpers.SheetProbeOps(
+            role: { ("AXWindow", .success) },
+            sheetsCount: { (false, .success) },
+            childRoles: { ([("AXGroup", .success), ("AXGroup", .success), ("AXSheet", .success)], .success) },
+            sheetPID: { (123, .success) },
+            sheetTitle: { ("Late", .success) }
+        )
+        let res3 = try AXHelpers.inspectActiveSheetCore(ops: budgetOps, remainingNodes: &rem3, deadline: nil)
+        XCTAssertFalse(res3.hasSheet)
+        XCTAssertEqual(rem3, 0)
+
+        // 4. Child sheet found within budget returns sheet metadata cleanly.
+        var rem4 = 5
+        let foundOps = AXHelpers.SheetProbeOps(
+            role: { ("AXWindow", .success) },
+            sheetsCount: { (false, .success) },
+            childRoles: { ([("AXGroup", .success), ("AXSheet", .success)], .success) },
+            sheetPID: { (777, .success) },
+            sheetTitle: { ("Confirm", .success) }
+        )
+        let res4 = try AXHelpers.inspectActiveSheetCore(ops: foundOps, remainingNodes: &rem4, deadline: nil)
+        XCTAssertTrue(res4.hasSheet)
+        XCTAssertEqual(res4.title, "Confirm")
+        XCTAssertEqual(res4.ownerPID, 777)
+        XCTAssertEqual(rem4, 3)
+    }
+
+    func testWindowsListCapabilityProvider() throws {
+        let target = AllowlistTarget(
+            id: "win-target",
+            bundleIdentifier: "com.example.WinTarget",
+            allowedOperations: [JanusOperation.windowsList]
+        )
+        let req = JanusRequest(operation: JanusOperation.windowsList, params: ["target": target.id])
+
+        // Missing ScreenCapture permission fails closed.
+        let denied = WindowsListCapabilityProvider(accessProbe: { false })
+        XCTAssertEqual(denied.preflight().state, .required)
+        XCTAssertThrowsError(try denied.execute(request: req, target: target, deadline: .now() + .seconds(2))) { err in
+            XCTAssertEqual((err as? CapabilityError)?.error.code, .permissionRequired)
+        }
+
+        // Granted permission returns windows list result cleanly.
+        let allowed = WindowsListCapabilityProvider(
+            accessProbe: { true },
+            windowFetcher: { tgt, _ in
+                WindowsListResult(
+                    targetId: tgt.id,
+                    pid: 55,
+                    launchGeneration: "55-1",
+                    windows: [
+                        WindowListEntry(windowId: 101, title: "Doc", bounds: AXBounds(x: 10, y: 20, width: 800, height: 600), isOnScreen: true),
+                    ]
+                )
+            }
+        )
+        let res = try allowed.execute(request: req, target: target, deadline: .now() + .seconds(2))
+        if case .windowsList(let list) = res.payload {
+            XCTAssertEqual(list.windows.count, 1)
+            XCTAssertEqual(list.windows[0].windowId, 101)
+            XCTAssertTrue(list.windows[0].isOnScreen)
+        } else {
+            XCTFail("Expected windowsList payload")
+        }
     }
 }

@@ -66,8 +66,10 @@ public protocol CapabilityProvider: Sendable {
     var descriptor: CapabilityDescriptor { get }
     /// Whether this capability requires an unlocked Aqua GUI session.
     var requiresAquaSession: Bool { get }
-    /// Promptless permission check only — NEVER triggers interactive TCC dialogs.
+    /// Promptless global permission check — NEVER triggers interactive TCC dialogs.
     func preflight() -> CapabilityPreflight
+    /// Promptless per-target permission check (defaults to `preflight()`).
+    func preflight(for target: AllowlistTarget) -> CapabilityPreflight
     func execute(
         request: JanusRequest,
         target: AllowlistTarget,
@@ -77,6 +79,9 @@ public protocol CapabilityProvider: Sendable {
 
 public extension CapabilityProvider {
     var requiresAquaSession: Bool { true }
+    func preflight(for target: AllowlistTarget) -> CapabilityPreflight {
+        preflight()
+    }
 }
 
 /// Immutable compile-time static registry of capabilities (no dynamic plugin loading).

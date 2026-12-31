@@ -281,9 +281,35 @@ public enum AllowlistLoader {
         ".gnupg",
         ".aws",
         "com.apple.tcc",
+        ".env",
+        ".git",
+        ".kube",
+        ".docker",
+        ".netrc",
     ]
 
-    /// Rejects non-absolute paths, traversal, NUL/control chars, OS system roots, and credential directories.
+    /// Shared case-insensitive denylist matching both workspace roots and relative path components.
+    public static func containsDeniedSensitivePath(loweredSegments: [String]) -> Bool {
+        for idx in 0..<loweredSegments.count {
+            let seg = loweredSegments[idx]
+            if deniedSensitiveSegments.contains(seg) || seg.hasPrefix(".env.") {
+                return true
+            }
+            if seg == "library" {
+                if idx + 1 < loweredSegments.count, loweredSegments[idx + 1] == "keychains" {
+                    return true
+                }
+                if idx + 2 < loweredSegments.count,
+                   loweredSegments[idx + 2] == "janus",
+                   (loweredSegments[idx + 1] == "application support" || loweredSegments[idx + 1] == "logs") {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// Rejects non-absolute paths, traversal, NUL/control chars, OS system roots, and credential/self-state directories.
     /// Compares case-insensitively to match macOS APFS semantics.
     /// Permits real temp paths such as `/var/folders/...` and `/private/var/folders/...` while rejecting `/var` and `/private/var`.
     public static func isAllowedWorkspaceRoot(_ rawPath: String) -> Bool {
@@ -317,14 +343,8 @@ public enum AllowlistLoader {
         if segments.contains("..") || segments.contains(".") {
             return false
         }
-        for idx in 0..<segments.count {
-            let seg = segments[idx]
-            if deniedSensitiveSegments.contains(seg) {
-                return false
-            }
-            if seg == "library", idx + 1 < segments.count, segments[idx + 1] == "keychains" {
-                return false
-            }
+        if containsDeniedSensitivePath(loweredSegments: segments) {
+            return false
         }
         return true
     }

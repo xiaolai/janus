@@ -93,6 +93,20 @@ def prove(root, out):
                 "if op_kind == 4 {\n            PolicyEvalDecision { allowed: 1, error_code: 0, control_lane: 0 }",
             ),
             (
+                "policy_headless_denied_gui_absent",
+                "policy_eval",
+                "op_kind ≡ 6",
+                "else if (op_kind == 6) | (op_kind == 7) | (op_kind == 10) | (op_kind == 11) {\n        PolicyEvalDecision { allowed: 1, error_code: 0, control_lane: 0 }",
+                "else if (op_kind == 6) | (op_kind == 7) | (op_kind == 10) | (op_kind == 11) {\n        PolicyEvalDecision { allowed: 0, error_code: 5, control_lane: 0 }",
+            ),
+            (
+                "policy_unknown_op12_allowed",
+                "policy_eval",
+                "12 ≤ op_kind",
+                "else if op_kind >= 12 {\n        PolicyEvalDecision { allowed: 0, error_code: 1, control_lane: 0 }",
+                "else if op_kind >= 12 {\n        PolicyEvalDecision { allowed: 1, error_code: 0, control_lane: 0 }",
+            ),
+            (
                 "circuit_open_tick_bypass",
                 "circuit_step",
                 "backoff_elapsed ≡ 0",

@@ -9,7 +9,11 @@ import JanusTransport
 public final class JanusHostRuntime: @unchecked Sendable {
     public let hostVersion: String
     public let socketPath: String
-    public let allowlist: AllowlistConfig
+    private let allowlistLock = NSLock()
+    private var _allowlist: AllowlistConfig
+    public var allowlist: AllowlistConfig {
+        allowlistLock.withLock { _allowlist }
+    }
     public let auditLog: AuditLog
     public let registry: CapabilityRegistry
     public let circuitBreakers: CircuitBreakerRegistry
@@ -32,7 +36,7 @@ public final class JanusHostRuntime: @unchecked Sendable {
     ) {
         self.hostVersion = hostVersion
         self.socketPath = socketPath
-        self.allowlist = allowlist
+        self._allowlist = allowlist
         self.auditLog = auditLog
         self.registry = registry
         self.sessionProvider = sessionProvider
@@ -64,23 +68,49 @@ public final class JanusHostRuntime: @unchecked Sendable {
         server.stop()
     }
 
+    /// Atomically reloads the allowlist from disk. Preserves the prior config on any load/validation error.
+    public func reloadAllowlist(from path: String) throws {
+        let updated = try AllowlistLoader.load(from: path)
+        replaceAllowlist(updated)
+    }
+
+    /// Thread-safely swaps the active allowlist configuration.
+    public func replaceAllowlist(_ config: AllowlistConfig) {
+        allowlistLock.withLock {
+            _allowlist = config
+        }
+    }
+
     public func buildHealthReport() -> HealthReport {
+        let activeAllowlist = allowlist
         let open = circuitBreakers.openBreakers()
         let nowMs = Int64(ProcessInfo.processInfo.systemUptime * 1000.0)
         let readiness = buildReadinessReport(openBreakers: open)
+        let targetIds = Array(Set(activeAllowlist.targets.map(\.id))).sorted()
         return HealthReport(
             status: open.isEmpty ? "ok" : "degraded",
             hostVersion: hostVersion,
-            policyVersion: allowlist.policyVersion,
+            policyVersion: activeAllowlist.policyVersion,
             uptimeMs: max(0, nowMs - startUptimeMs),
             openBreakers: open,
-            readiness: readiness
+            readiness: readiness,
+            targetIds: targetIds
         )
     }
 
     public func buildReadinessReport(openBreakers: [String]? = nil) -> ReadinessReport {
         let session = sessionProvider.currentSessionState()
         let open = openBreakers ?? circuitBreakers.openBreakers()
+
+        var degradedOps = Set<String>()
+        var hasLegacyOpenBreaker = false
+        for key in open {
+            if let sep = key.range(of: "::") {
+                degradedOps.insert(String(key[sep.upperBound...]))
+            } else {
+                hasLegacyOpenBreaker = true
+            }
+        }
 
         var permissions: [String: String] = [:]
         var axTrust: UInt64 = TCCState.unknown.rawValue
@@ -92,8 +122,9 @@ public final class JanusHostRuntime: @unchecked Sendable {
         for provider in registry.allProviders() {
             let desc = provider.descriptor
             let pre = provider.preflight()
+            let isPerTargetAutomation = pre.state == .unknown && pre.detailCode == "per_target_automation_only"
             if let svc = desc.requiredService {
-                permissions[svc] = pre.state.wireName
+                permissions[svc] = isPerTargetAutomation ? "per_target" : pre.state.wireName
                 if svc == "Accessibility" {
                     hasAXProvider = true
                     axTrust = pre.state.rawValue
@@ -102,11 +133,14 @@ public final class JanusHostRuntime: @unchecked Sendable {
                     sckState = pre.state.rawValue
                 }
             }
+            let isCapDegraded = hasLegacyOpenBreaker || degradedOps.contains(desc.name)
             let status: String
-            if !open.isEmpty {
+            if isCapDegraded {
                 status = "degraded"
             } else if session != .unlockedAqua && provider.requiresAquaSession {
                 status = "unavailable"
+            } else if isPerTargetAutomation {
+                status = "per_target"
             } else {
                 switch pre.state {
                 case .granted: status = "ready"
@@ -128,12 +162,12 @@ public final class JanusHostRuntime: @unchecked Sendable {
             sessionState: session.rawValue,
             axTrust: axTrust,
             sckState: sckState,
-            openBreakers: UInt64(open.count)
+            openBreakers: 0
         )
         let evalState = ReadinessState(rawValue: eval.state) ?? .guiAbsent
         let reconciledCaps = capStatuses.map { cap -> CapabilityStatus in
             let requiresAqua = registry.provider(for: cap.name)?.requiresAquaSession ?? true
-            if evalState == .degraded {
+            if hasLegacyOpenBreaker || degradedOps.contains(cap.name) {
                 return CapabilityStatus(name: cap.name, status: "degraded", requiredService: cap.requiredService, readOnly: cap.readOnly)
             }
             if (evalState == .guiAbsent || evalState == .sessionLocked) && requiresAqua {
@@ -164,6 +198,7 @@ public final class JanusHostRuntime: @unchecked Sendable {
         reply: @escaping @Sendable (ServerReply) -> Void
     ) {
         let startNs = DispatchTime.now().uptimeNanoseconds
+        let activeAllowlist = allowlist
         let opKind = JanusOperation.opKind(for: request.operation)
         let reqValid: UInt64 = isRequestSchemaValid(request) ? 1 : 0
         let policy = PolicyEngine.evaluate(
@@ -177,10 +212,10 @@ public final class JanusHostRuntime: @unchecked Sendable {
         guard policy.allowed, policy.controlLane else {
             let code = policy.janusErrorCode ?? .policyDenied
             let err = JanusError(code: code, detailCode: "control_policy_denied")
-            finish(request: request, peer: peer, startNs: startNs, response: .failure(
+            finish(request: request, peer: peer, policyVersion: activeAllowlist.policyVersion, startNs: startNs, response: .failure(
                 requestId: request.requestId,
                 operation: request.operation,
-                policyVersion: allowlist.policyVersion,
+                policyVersion: activeAllowlist.policyVersion,
                 durationMs: elapsedMs(since: startNs),
                 error: err
             ), reply: reply)
@@ -188,14 +223,14 @@ public final class JanusHostRuntime: @unchecked Sendable {
         }
 
         let attributionId: String?
-        switch verifyAttributionToken(for: request) {
+        switch verifyAttributionToken(for: request, allowlist: activeAllowlist) {
         case .success(let tokenID):
             attributionId = tokenID
         case .failure(let err):
-            finish(request: request, peer: peer, startNs: startNs, response: .failure(
+            finish(request: request, peer: peer, policyVersion: activeAllowlist.policyVersion, startNs: startNs, response: .failure(
                 requestId: request.requestId,
                 operation: request.operation,
-                policyVersion: allowlist.policyVersion,
+                policyVersion: activeAllowlist.policyVersion,
                 durationMs: elapsedMs(since: startNs),
                 error: err
             ), reply: reply)
@@ -210,20 +245,20 @@ public final class JanusHostRuntime: @unchecked Sendable {
             payload = .capabilities(registry.descriptors())
         default:
             let err = JanusError(code: .policyDenied, detailCode: "unknown_control_op")
-            finish(request: request, peer: peer, startNs: startNs, response: .failure(
+            finish(request: request, peer: peer, policyVersion: activeAllowlist.policyVersion, startNs: startNs, response: .failure(
                 requestId: request.requestId,
                 operation: request.operation,
-                policyVersion: allowlist.policyVersion,
+                policyVersion: activeAllowlist.policyVersion,
                 durationMs: elapsedMs(since: startNs),
                 error: err
             ), attributionId: attributionId, reply: reply)
             return
         }
 
-        finish(request: request, peer: peer, startNs: startNs, response: .success(
+        finish(request: request, peer: peer, policyVersion: activeAllowlist.policyVersion, startNs: startNs, response: .success(
             requestId: request.requestId,
             operation: request.operation,
-            policyVersion: allowlist.policyVersion,
+            policyVersion: activeAllowlist.policyVersion,
             durationMs: elapsedMs(since: startNs),
             payload: payload
         ), attributionId: attributionId, reply: reply)
@@ -235,6 +270,7 @@ public final class JanusHostRuntime: @unchecked Sendable {
         reply: @escaping @Sendable (ServerReply) -> Void
     ) {
         let startNs = DispatchTime.now().uptimeNanoseconds
+        let activeAllowlist = allowlist
         let opKind = JanusOperation.opKind(for: request.operation)
 
         // Step 1: Schema validation + peer check + known operation check
@@ -249,10 +285,10 @@ public final class JanusHostRuntime: @unchecked Sendable {
         )
         guard initialPolicy.allowed else {
             let err = JanusError(code: initialPolicy.janusErrorCode ?? .invalidRequest, detailCode: "initial_policy_denied")
-            finish(request: request, peer: peer, startNs: startNs, response: .failure(
+            finish(request: request, peer: peer, policyVersion: activeAllowlist.policyVersion, startNs: startNs, response: .failure(
                 requestId: request.requestId,
                 operation: request.operation,
-                policyVersion: allowlist.policyVersion,
+                policyVersion: activeAllowlist.policyVersion,
                 durationMs: elapsedMs(since: startNs),
                 error: err
             ), reply: reply)
@@ -261,14 +297,14 @@ public final class JanusHostRuntime: @unchecked Sendable {
 
         // Step 1b: Optional out-of-band attribution token check (audit correlation only)
         let attributionId: String?
-        switch verifyAttributionToken(for: request) {
+        switch verifyAttributionToken(for: request, allowlist: activeAllowlist) {
         case .success(let tokenID):
             attributionId = tokenID
         case .failure(let err):
-            finish(request: request, peer: peer, startNs: startNs, response: .failure(
+            finish(request: request, peer: peer, policyVersion: activeAllowlist.policyVersion, startNs: startNs, response: .failure(
                 requestId: request.requestId,
                 operation: request.operation,
-                policyVersion: allowlist.policyVersion,
+                policyVersion: activeAllowlist.policyVersion,
                 durationMs: elapsedMs(since: startNs),
                 error: err
             ), reply: reply)
@@ -278,10 +314,10 @@ public final class JanusHostRuntime: @unchecked Sendable {
         // Step 2: Resolve capability provider & allowlisted target
         guard let provider = registry.provider(for: request.operation) else {
             let err = JanusError(code: .policyDenied, detailCode: "capability_not_registered")
-            finish(request: request, peer: peer, startNs: startNs, response: .failure(
+            finish(request: request, peer: peer, policyVersion: activeAllowlist.policyVersion, startNs: startNs, response: .failure(
                 requestId: request.requestId,
                 operation: request.operation,
-                policyVersion: allowlist.policyVersion,
+                policyVersion: activeAllowlist.policyVersion,
                 durationMs: elapsedMs(since: startNs),
                 error: err
             ), attributionId: attributionId, reply: reply)
@@ -290,31 +326,29 @@ public final class JanusHostRuntime: @unchecked Sendable {
 
         guard let targetID = request.params?["target"],
               !targetID.isEmpty,
-              let target = allowlist.target(id: targetID),
-              allowlist.isOperationAllowed(request.operation, targetID: targetID) else {
+              let target = activeAllowlist.target(id: targetID),
+              activeAllowlist.isOperationAllowed(request.operation, targetID: targetID) else {
             let err = JanusError(code: .policyDenied, detailCode: "target_not_allowed")
-            finish(request: request, peer: peer, startNs: startNs, response: .failure(
+            finish(request: request, peer: peer, policyVersion: activeAllowlist.policyVersion, startNs: startNs, response: .failure(
                 requestId: request.requestId,
                 operation: request.operation,
-                policyVersion: allowlist.policyVersion,
+                policyVersion: activeAllowlist.policyVersion,
                 durationMs: elapsedMs(since: startNs),
                 error: err
             ), attributionId: attributionId, reply: reply)
             return
         }
 
-        // Step 3: Session & promptless TCC preflight via proved PolicyEngine
+        // Step 3: Real session & promptless TCC preflight passed straight into proved PolicyEngine (zero bypass).
         let session = sessionProvider.currentSessionState()
-        let preflight = provider.preflight()
-        let effectiveSession = provider.requiresAquaSession ? session.rawValue : SessionState.unlockedAqua.rawValue
-        let effectiveTCC = provider.descriptor.requiredService == nil ? TCCState.granted.rawValue : preflight.state.rawValue
+        let preflight = provider.preflight(for: target)
         let fullPolicy = PolicyEngine.evaluate(
             peerOK: peer.requirementMatched ? 1 : 0,
             reqValid: reqValid,
             opKind: opKind,
             targetAllowed: 1,
-            sessionState: effectiveSession,
-            tccState: effectiveTCC
+            sessionState: session.rawValue,
+            tccState: preflight.state.rawValue
         )
         guard fullPolicy.allowed else {
             let err = JanusError(
@@ -322,19 +356,19 @@ public final class JanusHostRuntime: @unchecked Sendable {
                 service: preflight.service ?? provider.descriptor.requiredService,
                 detailCode: preflight.detailCode ?? "preflight_denied"
             )
-            finish(request: request, peer: peer, startNs: startNs, response: .failure(
+            finish(request: request, peer: peer, policyVersion: activeAllowlist.policyVersion, startNs: startNs, response: .failure(
                 requestId: request.requestId,
                 operation: request.operation,
-                policyVersion: allowlist.policyVersion,
+                policyVersion: activeAllowlist.policyVersion,
                 durationMs: elapsedMs(since: startNs),
                 error: err
             ), attributionId: attributionId, reply: reply)
             return
         }
 
-        // Step 4: Admission & CircuitBreaker check
-        let breaker = circuitBreakers.breaker(for: target.id)
-        let inFlight: UInt64 = workerPool.isInFlight(targetID: target.id) ? 1 : 0
+        // Step 4: Per-(targetID, op) Admission & CircuitBreaker check
+        let breaker = circuitBreakers.breaker(for: target.id, operation: request.operation)
+        let inFlight: UInt64 = workerPool.isInFlight(targetID: target.id, operation: request.operation) ? 1 : 0
         let admission = breaker.canAdmit(opKind: opKind, inFlight: inFlight)
         guard admission.allowed else {
             let err = JanusError(
@@ -342,20 +376,21 @@ public final class JanusHostRuntime: @unchecked Sendable {
                 service: provider.descriptor.requiredService,
                 detailCode: admission.janusErrorCode == .targetBusy ? "target_busy" : "breaker_open"
             )
-            finish(request: request, peer: peer, startNs: startNs, response: .failure(
+            finish(request: request, peer: peer, policyVersion: activeAllowlist.policyVersion, startNs: startNs, response: .failure(
                 requestId: request.requestId,
                 operation: request.operation,
-                policyVersion: allowlist.policyVersion,
+                policyVersion: activeAllowlist.policyVersion,
                 durationMs: elapsedMs(since: startNs),
                 error: err
             ), attributionId: attributionId, reply: reply)
             return
         }
 
-        // Step 5: Submit onto target's dedicated non-cooperative serial DispatchQueue
+        // Step 5: Submit onto (targetID, op)'s dedicated non-cooperative serial DispatchQueue
         let deadlineMs = min(request.deadlineMs, provider.descriptor.maxDeadlineMs)
         let submitted = workerPool.submit(
             targetID: target.id,
+            operationName: request.operation,
             deadlineMs: deadlineMs,
             operation: { deadline in
                 try provider.execute(request: request, target: target, deadline: deadline)
@@ -373,11 +408,12 @@ public final class JanusHostRuntime: @unchecked Sendable {
                     self.finish(
                         request: request,
                         peer: peer,
+                        policyVersion: activeAllowlist.policyVersion,
                         startNs: startNs,
                         response: .success(
                             requestId: request.requestId,
                             operation: request.operation,
-                            policyVersion: self.allowlist.policyVersion,
+                            policyVersion: activeAllowlist.policyVersion,
                             durationMs: self.elapsedMs(since: startNs),
                             payload: result.payload
                         ),
@@ -392,11 +428,12 @@ public final class JanusHostRuntime: @unchecked Sendable {
                     self.finish(
                         request: request,
                         peer: peer,
+                        policyVersion: activeAllowlist.policyVersion,
                         startNs: startNs,
                         response: .failure(
                             requestId: request.requestId,
                             operation: request.operation,
-                            policyVersion: self.allowlist.policyVersion,
+                            policyVersion: activeAllowlist.policyVersion,
                             durationMs: self.elapsedMs(since: startNs),
                             error: capError.error
                         ),
@@ -408,11 +445,12 @@ public final class JanusHostRuntime: @unchecked Sendable {
                     self.finish(
                         request: request,
                         peer: peer,
+                        policyVersion: activeAllowlist.policyVersion,
                         startNs: startNs,
                         response: .failure(
                             requestId: request.requestId,
                             operation: request.operation,
-                            policyVersion: self.allowlist.policyVersion,
+                            policyVersion: activeAllowlist.policyVersion,
                             durationMs: self.elapsedMs(since: startNs),
                             error: JanusError(
                                 code: .deadlineExceeded,
@@ -429,10 +467,10 @@ public final class JanusHostRuntime: @unchecked Sendable {
 
         if !submitted {
             let err = JanusError(code: .targetBusy, detailCode: "target_slot_occupied")
-            finish(request: request, peer: peer, startNs: startNs, response: .failure(
+            finish(request: request, peer: peer, policyVersion: activeAllowlist.policyVersion, startNs: startNs, response: .failure(
                 requestId: request.requestId,
                 operation: request.operation,
-                policyVersion: allowlist.policyVersion,
+                policyVersion: activeAllowlist.policyVersion,
                 durationMs: elapsedMs(since: startNs),
                 error: err
             ), attributionId: attributionId, reply: reply)
@@ -453,7 +491,7 @@ public final class JanusHostRuntime: @unchecked Sendable {
         return Int((now - startNs) / 1_000_000)
     }
 
-    private func verifyAttributionToken(for request: JanusRequest) -> Result<String?, JanusError> {
+    private func verifyAttributionToken(for request: JanusRequest, allowlist: AllowlistConfig) -> Result<String?, JanusError> {
         guard let rawToken = request.attributionToken, !rawToken.isEmpty else {
             return .success(nil)
         }
@@ -470,6 +508,7 @@ public final class JanusHostRuntime: @unchecked Sendable {
     private func finish(
         request: JanusRequest,
         peer: PeerIdentity,
+        policyVersion: String,
         startNs: UInt64,
         response: JanusResponse,
         attachFD: Int32? = nil,
@@ -483,7 +522,7 @@ public final class JanusHostRuntime: @unchecked Sendable {
             operation: request.operation,
             durationMs: elapsedMs(since: startNs),
             resultCode: response.ok ? "OK" : (response.error?.code.rawValue ?? JanusErrorCode.internalError.rawValue),
-            policyVersion: allowlist.policyVersion,
+            policyVersion: policyVersion,
             attributionId: attributionId
         )
         do {
@@ -496,7 +535,7 @@ public final class JanusHostRuntime: @unchecked Sendable {
             let failResponse = JanusResponse.failure(
                 requestId: request.requestId,
                 operation: request.operation,
-                policyVersion: allowlist.policyVersion,
+                policyVersion: policyVersion,
                 durationMs: elapsedMs(since: startNs),
                 error: JanusError(code: .internalError, detailCode: "audit_write_failed")
             )

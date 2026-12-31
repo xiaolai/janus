@@ -217,14 +217,14 @@ final class JanusHostCoreTests: XCTestCase {
             gate.signal()
             XCTAssertEqual(lateDiscardSem.wait(timeout: .now() + .seconds(2)), .success)
             let waitDeadline = Date().addingTimeInterval(1.0)
-            while workerPool.isInFlight(targetID: "hung-target") && Date() < waitDeadline {
+            while workerPool.isInFlight(targetID: "hung-target", operation: JanusOperation.testWindowTitle) && Date() < waitDeadline {
                 usleep(2_000)
             }
-            XCTAssertFalse(workerPool.isInFlight(targetID: "hung-target"))
+            XCTAssertFalse(workerPool.isInFlight(targetID: "hung-target", operation: JanusOperation.testWindowTitle))
         }
         XCTAssertEqual(deadlineCount, 3)
         XCTAssertEqual(workerPool.lateDiscardCount(), 3)
-        XCTAssertEqual(breakerRegistry.openBreakers(), ["hung-target"])
+        XCTAssertEqual(breakerRegistry.openBreakers(), ["hung-target::test_window.title"])
 
         // 2. Send remaining 97 calls against the open breaker — every one returns TARGET_DEGRADED fast!
         var degradedCount = 0
@@ -258,7 +258,7 @@ final class JanusHostCoreTests: XCTestCase {
             XCTAssertTrue(healthResp.response.ok)
             if case .health(let report) = healthResp.response.payload {
                 XCTAssertEqual(report.status, "degraded")
-                XCTAssertEqual(report.openBreakers, ["hung-target"])
+                XCTAssertEqual(report.openBreakers, ["hung-target::test_window.title"])
             } else {
                 XCTFail("Expected health payload")
             }
@@ -509,6 +509,147 @@ final class JanusHostCoreTests: XCTestCase {
         )
         XCTAssertFalse(titleResp.response.ok)
         XCTAssertEqual(titleResp.response.error?.code, .guiAbsent)
+    }
+
+    func testPerOperationBreakerIsolationAndAllowlistReloadAndTargetIds() throws {
+        final class HungCaptureStub: CapabilityProvider {
+            let descriptor = CapabilityDescriptor(
+                name: JanusOperation.capture,
+                requiredService: "ScreenCapture",
+                readOnly: true,
+                maxDeadlineMs: 5000
+            )
+            func preflight() -> CapabilityPreflight { CapabilityPreflight(state: .granted, service: "ScreenCapture") }
+            func execute(request: JanusRequest, target: AllowlistTarget, deadline: DispatchTime) throws -> CapabilityExecutionResult {
+                throw CapabilityError(code: .pickerStalled, service: "ScreenCapture", detailCode: "stalled", isHangFailure: true)
+            }
+        }
+        final class FastWorkspaceStub: CapabilityProvider {
+            let descriptor = CapabilityDescriptor(
+                name: JanusOperation.workspaceRead,
+                requiredService: nil,
+                readOnly: true,
+                maxDeadlineMs: 5000
+            )
+            var requiresAquaSession: Bool { false }
+            func preflight() -> CapabilityPreflight { .granted }
+            func execute(request: JanusRequest, target: AllowlistTarget, deadline: DispatchTime) throws -> CapabilityExecutionResult {
+                CapabilityExecutionResult(payload: .workspaceRead(WorkspaceReadResult(
+                    targetId: target.id,
+                    relativePath: "a.txt",
+                    bytes: 2,
+                    sha256: String(repeating: "0", count: 64),
+                    contentBase64: "aGk="
+                )))
+            }
+        }
+        final class PerTargetAutoStub: CapabilityProvider {
+            let descriptor = CapabilityDescriptor(
+                name: JanusOperation.appleEventsQuery,
+                requiredService: "Automation",
+                readOnly: true,
+                maxDeadlineMs: 4000
+            )
+            func preflight() -> CapabilityPreflight {
+                CapabilityPreflight(state: .unknown, service: "Automation", detailCode: "per_target_automation_only")
+            }
+            func preflight(for target: AllowlistTarget) -> CapabilityPreflight {
+                CapabilityPreflight(state: .granted, service: "Automation")
+            }
+            func execute(request: JanusRequest, target: AllowlistTarget, deadline: DispatchTime) throws -> CapabilityExecutionResult {
+                CapabilityExecutionResult(payload: .appleEventsQuery(AppleEventsQueryResult(
+                    targetId: target.id,
+                    queryId: "running_state",
+                    value: "true",
+                    cached: false
+                )))
+            }
+        }
+
+        let dir = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let socketPath = dir.appendingPathComponent("iso.sock").path
+        let auditPath = dir.appendingPathComponent("audit.log").path
+        let allowlistFile = dir.appendingPathComponent("allow.json")
+
+        let initial = AllowlistConfig(
+            policyVersion: "v3-initial",
+            targets: [
+                AllowlistTarget(
+                    id: "zeta",
+                    bundleIdentifier: "com.example.Zeta",
+                    allowedOperations: [JanusOperation.capture, JanusOperation.workspaceRead, JanusOperation.appleEventsQuery]
+                ),
+                AllowlistTarget(
+                    id: "alpha",
+                    bundleIdentifier: "com.example.Alpha",
+                    allowedOperations: [JanusOperation.workspaceRead]
+                ),
+                AllowlistTarget(
+                    id: "alpha",
+                    bundleIdentifier: "com.example.AlphaDup",
+                    allowedOperations: [JanusOperation.workspaceRead]
+                ),
+            ]
+        )
+        let breakers = CircuitBreakerRegistry(threshold: 1, backoffSchedule: [60.0])
+        let runtime = JanusHostRuntime(
+            socketPath: socketPath,
+            allowlist: initial,
+            auditLog: try AuditLog(path: auditPath),
+            authenticator: AllowPeerAuth(),
+            registry: CapabilityRegistry(providers: [HungCaptureStub(), FastWorkspaceStub(), PerTargetAutoStub()]),
+            sessionProvider: StaticSessionStateProvider(.unlockedAqua),
+            circuitBreakers: breakers
+        )
+        try runtime.start()
+        defer { runtime.stop() }
+
+        // Trip capture breaker on zeta.
+        let capFail = try UnixSocketClient.send(
+            request: JanusRequest(requestId: "cap-hang", operation: JanusOperation.capture, params: ["target": "zeta"]),
+            socketPath: socketPath
+        )
+        XCTAssertFalse(capFail.response.ok)
+        XCTAssertEqual(breakers.openBreakers(), ["zeta::capture"])
+
+        // workspace.read on the SAME target stays healthy and NOT degraded!
+        let wsOK = try UnixSocketClient.send(
+            request: JanusRequest(requestId: "ws-ok", operation: JanusOperation.workspaceRead, params: ["target": "zeta", "path": "a.txt"]),
+            socketPath: socketPath
+        )
+        XCTAssertTrue(wsOK.response.ok)
+
+        // apple_events.query uses per-target preflight(for:) rather than global unknown.
+        let aeOK = try UnixSocketClient.send(
+            request: JanusRequest(requestId: "ae-ok", operation: JanusOperation.appleEventsQuery, params: ["target": "zeta", "queryId": "running_state"]),
+            socketPath: socketPath
+        )
+        XCTAssertTrue(aeOK.response.ok)
+
+        let health = runtime.buildHealthReport()
+        XCTAssertEqual(health.targetIds, ["alpha", "zeta"])
+        XCTAssertEqual(health.readiness?.permissions["Automation"], "per_target")
+        let capByName = Dictionary(uniqueKeysWithValues: (health.readiness?.capabilities ?? []).map { ($0.name, $0.status) })
+        XCTAssertEqual(capByName[JanusOperation.capture], "degraded")
+        XCTAssertEqual(capByName[JanusOperation.workspaceRead], "ready")
+        XCTAssertEqual(capByName[JanusOperation.appleEventsQuery], "per_target")
+
+        // Live reload succeeds with 0600 valid JSON and preserves prior config on error.
+        let updatedJSON = """
+        {"version":1,"policyVersion":"v3-reloaded","targets":[{"id":"beta","bundleIdentifier":"com.example.Beta","allowedOperations":["workspace.read"]}]}
+        """
+        try Data(updatedJSON.utf8).write(to: allowlistFile)
+        XCTAssertEqual(chmod(allowlistFile.path, 0o600), 0)
+        try runtime.reloadAllowlist(from: allowlistFile.path)
+        XCTAssertEqual(runtime.buildHealthReport().policyVersion, "v3-reloaded")
+        XCTAssertEqual(runtime.buildHealthReport().targetIds, ["beta"])
+
+        // Bad permissions reload fails closed and preserves v3-reloaded.
+        XCTAssertEqual(chmod(allowlistFile.path, 0o644), 0)
+        XCTAssertThrowsError(try runtime.reloadAllowlist(from: allowlistFile.path))
+        XCTAssertEqual(runtime.buildHealthReport().policyVersion, "v3-reloaded")
+        XCTAssertEqual(runtime.buildHealthReport().targetIds, ["beta"])
     }
 
     private func makeShortTempDir() throws -> URL {

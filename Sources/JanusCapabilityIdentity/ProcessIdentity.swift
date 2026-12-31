@@ -31,19 +31,98 @@ public struct VerifiedTargetProcess: Sendable, Equatable {
     }
 }
 
-/// Computes streaming SHA-256 hex digest of an executable file.
+private final class BinarySHA256Cache: @unchecked Sendable {
+    struct CacheKey: Hashable, Sendable {
+        let path: String
+        let dev: dev_t
+        let ino: ino_t
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let ctimeSec: Int
+        let ctimeNsec: Int
+        let size: Int64
+    }
+
+    static let shared = BinarySHA256Cache(maxEntries: 128)
+
+    private let lock = NSLock()
+    private let maxEntries: Int
+    private var entries: [CacheKey: String] = [:]
+    private var order: [CacheKey] = []
+
+    init(maxEntries: Int) {
+        self.maxEntries = max(1, maxEntries)
+    }
+
+    func get(_ key: CacheKey) -> String? {
+        lock.withLock {
+            guard let digest = entries[key] else { return nil }
+            order.removeAll { $0 == key }
+            order.append(key)
+            return digest
+        }
+    }
+
+    func set(_ key: CacheKey, digest: String) {
+        lock.withLock {
+            if entries[key] != nil {
+                order.removeAll { $0 == key }
+            } else {
+                while order.count >= maxEntries {
+                    let evicted = order.removeFirst()
+                    entries.removeValue(forKey: evicted)
+                }
+            }
+            entries[key] = digest
+            order.append(key)
+        }
+    }
+}
+
+/// Computes streaming SHA-256 hex digest of a regular executable file using `O_NOFOLLOW | O_NONBLOCK`,
+/// cached by `(path, st_dev, st_ino, st_mtime, st_ctime, st_size)`.
 public func binarySHA256(forPath filePath: String) -> String? {
-    guard !filePath.isEmpty, let handle = FileHandle(forReadingAtPath: filePath) else {
+    guard !filePath.isEmpty, !filePath.utf8.contains(0) else {
         return nil
     }
-    defer { try? handle.close() }
-    var hasher = SHA256()
-    while true {
-        let chunk = handle.readData(ofLength: 65_536)
-        if chunk.isEmpty { break }
-        hasher.update(data: chunk)
+    let fd = open(filePath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+    guard fd >= 0 else {
+        return nil
     }
-    return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    defer { close(fd) }
+
+    var st = stat()
+    guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+        return nil
+    }
+    let key = BinarySHA256Cache.CacheKey(
+        path: filePath,
+        dev: st.st_dev,
+        ino: st.st_ino,
+        mtimeSec: st.st_mtimespec.tv_sec,
+        mtimeNsec: st.st_mtimespec.tv_nsec,
+        ctimeSec: st.st_ctimespec.tv_sec,
+        ctimeNsec: st.st_ctimespec.tv_nsec,
+        size: st.st_size
+    )
+    if let cached = BinarySHA256Cache.shared.get(key) {
+        return cached
+    }
+
+    var hasher = SHA256()
+    var buffer = [UInt8](repeating: 0, count: 65_536)
+    while true {
+        let n = read(fd, &buffer, buffer.count)
+        if n == 0 { break }
+        if n < 0 {
+            if errno == EINTR { continue }
+            return nil
+        }
+        hasher.update(data: buffer.prefix(n))
+    }
+    let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    BinarySHA256Cache.shared.set(key, digest: digest)
+    return digest
 }
 
 /// Resolves executable path of a running PID using `proc_pidpath`.

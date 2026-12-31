@@ -13,13 +13,6 @@ public enum WorkspacePathPolicy {
         public let components: [String]
     }
 
-    private static let deniedSensitiveSegments: Set<String> = [
-        ".ssh",
-        ".gnupg",
-        ".aws",
-        "com.apple.tcc",
-    ]
-
     public static func selectRoot(requestedRoot: String?, target: AllowlistTarget) throws -> String {
         guard let roots = target.workspaceRoots, !roots.isEmpty else {
             throw CapabilityError(code: .policyDenied, detailCode: "workspace_roots_not_configured")
@@ -53,32 +46,98 @@ public enum WorkspacePathPolicy {
         guard !components.isEmpty else {
             throw CapabilityError(code: .invalidRequest, detailCode: "invalid_relative_path")
         }
-        for idx in 0..<components.count {
-            let comp = components[idx]
-            let lowered = comp.lowercased()
+        var loweredComponents: [String] = []
+        loweredComponents.reserveCapacity(components.count)
+        for comp in components {
             if comp.isEmpty || comp == "." {
                 throw CapabilityError(code: .invalidRequest, detailCode: "invalid_relative_path")
             }
             if comp == ".." {
                 throw CapabilityError(code: .policyDenied, detailCode: "path_traversal_forbidden")
             }
-            if deniedSensitiveSegments.contains(lowered) {
-                throw CapabilityError(code: .policyDenied, detailCode: "sensitive_path_forbidden")
-            }
-            if lowered == "library", idx + 1 < components.count, components[idx + 1].lowercased() == "keychains" {
-                throw CapabilityError(code: .policyDenied, detailCode: "sensitive_path_forbidden")
-            }
+            loweredComponents.append(comp.lowercased())
+        }
+        if AllowlistLoader.containsDeniedSensitivePath(loweredSegments: loweredComponents) {
+            throw CapabilityError(code: .policyDenied, detailCode: "sensitive_path_forbidden")
         }
         return ValidatedRelativePath(normalized: components.joined(separator: "/"), components: components)
     }
 
-    /// Canonicalizes an allowlisted root via `realpath`, re-checks system/credential denials,
-    /// and opens the directory with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
+    /// Rejects symlinked roots (including user-created intermediate symlinks) via `lstat`,
+    /// preserving only macOS's built-in `/tmp -> /private/tmp` and `/var -> /private/var` prefixes.
+    /// Re-checks `realpath` and system/credential denials, then opens with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
     public static func openCanonicalRootFD(configuredRoot: String) throws -> Int32 {
         guard AllowlistLoader.isAllowedWorkspaceRoot(configuredRoot) else {
             throw CapabilityError(code: .policyDenied, detailCode: "workspace_root_denied")
         }
-        guard let resolvedPtr = realpath(configuredRoot, nil) else {
+
+        var normalized = configuredRoot
+        while normalized.contains("//") {
+            normalized = normalized.replacingOccurrences(of: "//", with: "/")
+        }
+        while normalized.count > 1 && normalized.hasSuffix("/") {
+            normalized.removeLast()
+        }
+
+        // First lstat the configured root directly so any symlink leaf fails closed as symlink_forbidden.
+        var leafStat = stat()
+        guard lstat(normalized, &leafStat) == 0 else {
+            if errno == ENOENT {
+                throw CapabilityError(code: .targetUnavailable, detailCode: "workspace_root_missing")
+            }
+            throw CapabilityError(code: .policyDenied, detailCode: "workspace_root_unresolvable")
+        }
+        if (leafStat.st_mode & S_IFMT) == S_IFLNK {
+            throw CapabilityError(code: .policyDenied, detailCode: "symlink_forbidden")
+        }
+        guard (leafStat.st_mode & S_IFMT) == S_IFDIR else {
+            throw CapabilityError(code: .policyDenied, detailCode: "workspace_root_not_directory")
+        }
+
+        // Map macOS built-in system symlink prefixes ONLY, then lstat every remaining ancestor component.
+        let lowered = normalized.lowercased()
+        let canonicalCandidate: String
+        let startComponentsCount: Int
+        if lowered == "/tmp" {
+            canonicalCandidate = "/private/tmp"
+            startComponentsCount = 2
+        } else if lowered.hasPrefix("/tmp/") {
+            let suffix = String(normalized.dropFirst("/tmp".count))
+            canonicalCandidate = "/private/tmp" + suffix
+            startComponentsCount = 2
+        } else if lowered == "/var" {
+            canonicalCandidate = "/private/var"
+            startComponentsCount = 2
+        } else if lowered.hasPrefix("/var/") {
+            let suffix = String(normalized.dropFirst("/var".count))
+            canonicalCandidate = "/private/var" + suffix
+            startComponentsCount = 2
+        } else {
+            canonicalCandidate = normalized
+            startComponentsCount = 0
+        }
+
+        let comps = canonicalCandidate.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        var current = ""
+        for (idx, comp) in comps.enumerated() {
+            current += "/\(comp)"
+            if idx < startComponentsCount { continue }
+            var st = stat()
+            guard lstat(current, &st) == 0 else {
+                if errno == ENOENT {
+                    throw CapabilityError(code: .targetUnavailable, detailCode: "workspace_root_missing")
+                }
+                throw CapabilityError(code: .policyDenied, detailCode: "workspace_root_unresolvable")
+            }
+            if (st.st_mode & S_IFMT) == S_IFLNK {
+                throw CapabilityError(code: .policyDenied, detailCode: "symlink_forbidden")
+            }
+            guard (st.st_mode & S_IFMT) == S_IFDIR else {
+                throw CapabilityError(code: .policyDenied, detailCode: "workspace_root_not_directory")
+            }
+        }
+
+        guard let resolvedPtr = realpath(canonicalCandidate, nil) else {
             if errno == ENOENT {
                 throw CapabilityError(code: .targetUnavailable, detailCode: "workspace_root_missing")
             }

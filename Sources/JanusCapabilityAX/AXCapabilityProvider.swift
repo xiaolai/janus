@@ -52,7 +52,7 @@ public final class WindowTitleCapabilityProvider: CapabilityProvider {
             appElement: appEl,
             titleAllowlist: target.windowTitleAllowlist
         )
-        let sheet = AXHelpers.inspectActiveSheet(in: resolved.window)
+        let sheet = try AXHelpers.inspectActiveSheet(in: resolved.window, deadline: deadline)
         let result = WindowTitleResult(
             targetId: target.id,
             pid: process.pid,
@@ -143,7 +143,8 @@ public final class AXTreeCapabilityProvider: CapabilityProvider {
             depth: 1,
             maxDepth: bounds.maxDepth,
             remainingNodes: &remainingNodes,
-            deadline: deadline
+            deadline: deadline,
+            refPath: "0"
         )
         return CapabilityExecutionResult(payload: .axTree(root))
     }

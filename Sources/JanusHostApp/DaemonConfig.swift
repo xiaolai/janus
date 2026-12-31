@@ -24,6 +24,8 @@ struct DaemonOptions: Sendable {
     ]
 
     var daemonOnly: Bool = false
+    var openSettings: Bool = false
+    var openAddTarget: Bool = false
     var agentAction: AgentAction? = nil
     var socketPath: String = JanusSocketPath.defaultPath
     var allowlistPath: String = JanusSocketPath.defaultAllowlistPath
@@ -42,6 +44,11 @@ struct DaemonOptions: Sendable {
             switch arg {
             case "--daemon-only":
                 opts.daemonOnly = true
+            case "--open-settings":
+                opts.openSettings = true
+            case "--open-add-target":
+                opts.openSettings = true
+                opts.openAddTarget = true
             case "--agent-status":
                 opts.agentAction = .status
             case "--register-agent":
@@ -106,10 +113,13 @@ enum RuntimeFactory {
         let providers: [any CapabilityProvider] = [
             WindowTitleCapabilityProvider(tracker: tracker),
             AXTreeCapabilityProvider(tracker: tracker),
+            WindowsListCapabilityProvider(tracker: tracker),
             CaptureCapabilityProvider(tracker: tracker),
             AppleEventsCapabilityProvider(),
             WorkspaceReadCapabilityProvider(),
             WorkspaceWriteCapabilityProvider(),
+            WorkspaceListCapabilityProvider(),
+            WorkspaceStatCapabilityProvider(),
             InputCapabilityProvider(
                 environmentGate: InputEnvironmentGate(flagEnabled: options.enableSyntheticInput)
             ),

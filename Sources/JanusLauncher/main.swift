@@ -9,13 +9,13 @@ private enum JanusLauncherCLI {
     static func main() -> Never {
         let args = Array(CommandLine.arguments.dropFirst())
         guard let subcommand = args.first else {
-            emitResult(.failure(code: .invalidRequest, detailCode: "missing_subcommand"))
+            emitResult(LauncherResult.failure(code: .invalidRequest, detailCode: "missing_subcommand"))
             exit(2)
         }
 
         switch subcommand {
         case "-h", "--help":
-            print("Usage: janus-launcher <version | run --allowlist <path> --entry <id> [--timeout-ms <ms>] [--launchd-mode] [-- <args...>]>")
+            print("Usage: janus-launcher <version | list --allowlist <path> | check --allowlist <path> | run --allowlist <path> --entry <id> [--timeout-ms <ms>] [--launchd-mode] [-- <args...>]>")
             fflush(stdout)
             exit(0)
 
@@ -26,6 +26,39 @@ private enum JanusLauncherCLI {
                 "version": JanusVersion.current,
             ])
             exit(0)
+
+        case "list":
+            let optionArgs = Array(args.dropFirst())
+            guard let allowlistPath = optionValue("--allowlist", in: optionArgs) else {
+                emitResult(LauncherListResult(
+                    ok: false,
+                    errorCode: LauncherErrorCode.invalidRequest.rawValue,
+                    detailCode: "missing_required_flags"
+                ))
+                exit(2)
+            }
+            let engine = LauncherEngine()
+            let result = engine.listAllowlist(at: allowlistPath)
+            emitResult(result)
+            exit(result.ok ? 0 : 1)
+
+        case "check":
+            let optionArgs = Array(args.dropFirst())
+            guard let allowlistPath = optionValue("--allowlist", in: optionArgs) else {
+                emitResult(LauncherCheckResult(
+                    ok: false,
+                    errorCode: LauncherErrorCode.invalidRequest.rawValue,
+                    detailCode: "missing_required_flags"
+                ))
+                exit(2)
+            }
+            let engine = LauncherEngine()
+            let result = engine.checkAllowlist(at: allowlistPath)
+            emitResult(result)
+            if result.ok {
+                exit(0)
+            }
+            exit(result.errorCode == LauncherErrorCode.policyDenied.rawValue ? 10 : 1)
 
         case "run":
             let rest = Array(args.dropFirst())
@@ -41,20 +74,23 @@ private enum JanusLauncherCLI {
 
             guard let allowlistPath = optionValue("--allowlist", in: optionArgs),
                   let entryID = optionValue("--entry", in: optionArgs) else {
-                emitResult(.failure(code: .invalidRequest, detailCode: "missing_required_flags"))
+                emitResult(LauncherResult.failure(code: .invalidRequest, detailCode: "missing_required_flags"))
                 exit(2)
             }
+            let launchdMode = optionArgs.contains("--launchd-mode")
             let timeoutMs: Int
             if let rawTimeout = optionValue("--timeout-ms", in: optionArgs) {
-                guard let parsed = Int(rawTimeout), parsed >= 1, parsed <= 60_000 else {
-                    emitResult(.failure(entryId: entryID, code: .invalidRequest, detailCode: "invalid_timeout_ms"))
+                guard let parsed = Int(rawTimeout),
+                      parsed >= 0,
+                      parsed <= 60_000,
+                      (parsed >= 1 || launchdMode) else {
+                    emitResult(LauncherResult.failure(entryId: entryID, code: .invalidRequest, detailCode: "invalid_timeout_ms"))
                     exit(2)
                 }
                 timeoutMs = parsed
             } else {
                 timeoutMs = 5_000
             }
-            let launchdMode = optionArgs.contains("--launchd-mode")
 
             let engine = LauncherEngine()
             let result = engine.run(
@@ -79,7 +115,7 @@ private enum JanusLauncherCLI {
             }
 
         default:
-            emitResult(.failure(code: .invalidRequest, detailCode: "unknown_subcommand"))
+            emitResult(LauncherResult.failure(code: .invalidRequest, detailCode: "unknown_subcommand"))
             exit(2)
         }
     }
@@ -91,7 +127,7 @@ private enum JanusLauncherCLI {
         return args[idx + 1]
     }
 
-    private static func emitResult(_ result: LauncherResult) {
+    private static func emitResult<T: Encodable>(_ result: T) {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         if let data = try? encoder.encode(result), let line = String(data: data, encoding: .utf8) {

@@ -68,8 +68,16 @@ public final class PerPIDWorkerPool: @unchecked Sendable {
         self.onLateDiscard = onLateDiscard
     }
 
+    public static func slotKey(targetID: String, operation: String) -> String {
+        "\(targetID)::\(operation)"
+    }
+
     public func isInFlight(targetID: String) -> Bool {
         lock.withLock { slots[targetID]?.inFlight ?? false }
+    }
+
+    public func isInFlight(targetID: String, operation: String) -> Bool {
+        isInFlight(targetID: Self.slotKey(targetID: targetID, operation: operation))
     }
 
     public func activeInFlightCount() -> Int {
@@ -84,8 +92,26 @@ public final class PerPIDWorkerPool: @unchecked Sendable {
         lock.withLock { slots.count }
     }
 
-    /// Attempts to claim the single slot for `targetID` and dispatch `operation`.
-    /// Returns `false` immediately if `targetID` already has a request in flight.
+    /// Attempts to claim the single slot for `(targetID, operationName)` and dispatch `operation`.
+    /// Returns `false` immediately if that `(targetID, operationName)` slot already has a request in flight.
+    @discardableResult
+    public func submit(
+        targetID: String,
+        operationName: String,
+        deadlineMs: Int,
+        operation: @escaping @Sendable (DispatchTime) throws -> CapabilityExecutionResult,
+        completion: @escaping @Sendable (WorkOutcome) -> Void
+    ) -> Bool {
+        submit(
+            targetID: Self.slotKey(targetID: targetID, operation: operationName),
+            deadlineMs: deadlineMs,
+            operation: operation,
+            completion: completion
+        )
+    }
+
+    /// Attempts to claim the single slot for `targetID` (or precomposed `"\(targetID)::\(op)"` key) and dispatch `operation`.
+    /// Returns `false` immediately if that slot already has a request in flight.
     @discardableResult
     public func submit(
         targetID: String,

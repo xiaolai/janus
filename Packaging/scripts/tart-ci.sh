@@ -159,14 +159,17 @@ cleanup_guest() {
   if [[ "${LOADED}" -eq 1 ]]; then
     launchctl bootout "gui/${UID_VAL}/${LABEL}" >/dev/null 2>&1 || true
   fi
+  if [[ -n "${WS_BASE:-}" && -d "${WS_BASE}" ]]; then
+    rm -rf "${WS_BASE}"
+  fi
   rm -rf "${WORK_DIR}"
 }
 trap cleanup_guest EXIT
 
 SHARED_DIR="/Volumes/My Shared Files/janus"
-cp -R "${SHARED_DIR}/JanusHost.app" "${WORK_DIR}/JanusHost.app"
+COPYFILE_DISABLE=1 tar --no-xattrs -C "${SHARED_DIR}" -cf - JanusHost.app | tar --no-xattrs -C "${WORK_DIR}" -xf -
 if [[ -d "${SHARED_DIR}/JanusTestTargetApp.app" ]]; then
-  cp -R "${SHARED_DIR}/JanusTestTargetApp.app" "${WORK_DIR}/JanusTestTargetApp.app"
+  COPYFILE_DISABLE=1 tar --no-xattrs -C "${SHARED_DIR}" -cf - JanusTestTargetApp.app | tar --no-xattrs -C "${WORK_DIR}" -xf -
 fi
 mkdir -p "${WORK_DIR}/bin"
 chmod 700 "${WORK_DIR}/bin"
@@ -249,6 +252,9 @@ import hashlib, json, os, subprocess, sys
 launcher_bin, work_dir = sys.argv[1:3]
 res = {
     "ok": False,
+    "list_ok": False,
+    "check_valid_ok": False,
+    "check_invalid_denied_ok": False,
     "spawn_true_ok": False,
     "spawn_exit_code": None,
     "sha_mismatch_denied_ok": False,
@@ -263,6 +269,7 @@ try:
     with open("/usr/bin/true", "rb") as fh:
         true_sha = hashlib.sha256(fh.read()).hexdigest()
     allowlist_path = os.path.join(work_dir, "launcher-allowlist.json")
+    valid_only_path = os.path.join(work_dir, "launcher-allowlist-valid.json")
     cfg = {
         "version": 1,
         "entries": [
@@ -270,12 +277,32 @@ try:
             {"id": "true_bad_sha", "executablePath": "/usr/bin/true", "expectedSHA256": "0" * 64},
         ],
     }
-    fd = os.open(allowlist_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.fchmod(fd, 0o600)
-        os.write(fd, json.dumps(cfg).encode("utf-8"))
-    finally:
-        os.close(fd)
+    valid_cfg = {
+        "version": 1,
+        "entries": [
+            {"id": "true_ok", "executablePath": "/usr/bin/true", "expectedSHA256": true_sha},
+        ],
+    }
+    for p, content in [(allowlist_path, cfg), (valid_only_path, valid_cfg)]:
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, json.dumps(content).encode("utf-8"))
+        finally:
+            os.close(fd)
+
+    p_list = subprocess.run([launcher_bin, "list", "--allowlist", allowlist_path], capture_output=True, text=True, timeout=10.0)
+    obj_list = json.loads(p_list.stdout.strip()) if p_list.stdout.strip() else {}
+    entries = obj_list.get("entries") or []
+    res["list_ok"] = (p_list.returncode == 0 and obj_list.get("ok") is True and len(entries) == 2)
+
+    p_chk_ok = subprocess.run([launcher_bin, "check", "--allowlist", valid_only_path], capture_output=True, text=True, timeout=10.0)
+    obj_chk_ok = json.loads(p_chk_ok.stdout.strip()) if p_chk_ok.stdout.strip() else {}
+    res["check_valid_ok"] = (p_chk_ok.returncode == 0 and obj_chk_ok.get("ok") is True)
+
+    p_chk_bad = subprocess.run([launcher_bin, "check", "--allowlist", allowlist_path], capture_output=True, text=True, timeout=10.0)
+    obj_chk_bad = json.loads(p_chk_bad.stdout.strip()) if p_chk_bad.stdout.strip() else {}
+    res["check_invalid_denied_ok"] = (p_chk_bad.returncode == 10 and obj_chk_bad.get("ok") is False and obj_chk_bad.get("errorCode") == "POLICY_DENIED")
 
     p_ok = subprocess.run([launcher_bin, "run", "--allowlist", allowlist_path, "--entry", "true_ok"], capture_output=True, text=True, timeout=10.0)
     obj_ok = json.loads(p_ok.stdout.strip()) if p_ok.stdout.strip() else {}
@@ -292,7 +319,14 @@ try:
     res["launchd_mode_error_code"] = obj_ld.get("errorCode")
     res["launchd_mode_rejected_ok"] = (p_ld.returncode == 77 and obj_ld.get("ok") is False and obj_ld.get("errorCode") == "INVALID_PARENT_ATTRIBUTION" and obj_ld.get("detailCode") == "parent_not_launchd")
 
-    res["ok"] = bool(res["spawn_true_ok"] and res["sha_mismatch_denied_ok"] and res["launchd_mode_rejected_ok"])
+    res["ok"] = bool(
+        res["list_ok"]
+        and res["check_valid_ok"]
+        and res["check_invalid_denied_ok"]
+        and res["spawn_true_ok"]
+        and res["sha_mismatch_denied_ok"]
+        and res["launchd_mode_rejected_ok"]
+    )
 except Exception:
     pass
 print(json.dumps(res))
@@ -316,8 +350,11 @@ AUTHREQ_PROMPTS=""
 BTM_JSON='{"lines":null,"rc":null,"timed_out":false,"janus_present":false}'
 ATTRIBUTION_JSON='{"ok":false,"valid_call_ok":false,"invalid_token_denied_ok":false,"attribution_recorded_ok":false,"raw_canary_count_in_audit":null}'
 APPLE_EVENTS_JSON='{"ok":false,"result_code":null,"detail_code":null}'
-WORKSPACE_JSON='{"ok":false,"round_trip_match":false,"symlink_denied_ok":false,"symlink_detail_code":null}'
-SYNTHETIC_INPUT_JSON='{"ok":false,"hv_vmm_present":null,"result_code":null,"detail_code":null}'
+WORKSPACE_JSON='{"ok":false,"round_trip_match":false,"list_ok":false,"stat_ok":false,"symlink_denied_ok":false,"sensitive_denied_ok":false,"symlink_detail_code":null}'
+SYNTHETIC_INPUT_JSON='{"ok":false,"hv_vmm_present":null,"result_code":null,"detail_code":null,"bounds_denial_ok":false,"bounds_result_code":null,"bounds_detail_code":null}'
+FLOCK_JSON='{"ok":false,"second_rc":null,"socket_intact":false,"primary_health_ok":false}'
+CLI_ONBOARDING_JSON='{"ok":false,"help_ok":false,"allowlist_init_ok":false,"allowlist_add_ok":false,"allowlist_check_ok":false,"doctor_ok":false}'
+WINDOWS_CAPTURE_JSON='{"ok":false,"windows_list_ok":false,"windows_list_code":null,"capture_out_ok":false,"capture_code":null}'
 
 if [[ "${AQUA_OK}" -eq 1 ]]; then
   SOCK_PATH="${WORK_DIR}/c.sock"
@@ -325,9 +362,11 @@ if [[ "${AQUA_OK}" -eq 1 ]]; then
     echo "error: socket path exceeds 103 bytes (${#SOCK_PATH})" >&2
     exit 1
   fi
-  WS_ROOT="${WORK_DIR}/ws"
-  mkdir -p "${WS_ROOT}"
-  chmod 700 "${WS_ROOT}"
+  WS_BASE="$(mktemp -d "${TMPDIR:-/tmp}/janus-ci-ws.XXXXXX")"
+  chmod 700 "${WS_BASE}"
+  mkdir -p "${WS_BASE}/ws"
+  chmod 700 "${WS_BASE}/ws"
+  WS_ROOT="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${WS_BASE}/ws")"
   OUTSIDE_FILE="${WORK_DIR}/outside.txt"
   printf 'janus-outside-sentinel' > "${OUTSIDE_FILE}"
   chmod 600 "${OUTSIDE_FILE}"
@@ -349,7 +388,7 @@ cfg = {
         {
             "id": "test_window",
             "bundleIdentifier": "com.lixiaolai.janus.test-target",
-            "allowedOperations": ["test_window.title", "ax.tree", "capture", "input.send"],
+            "allowedOperations": ["test_window.title", "ax.tree", "windows.list", "capture", "input.send"],
             "allowSyntheticInput": True,
         },
         {
@@ -360,7 +399,7 @@ cfg = {
         {
             "id": "workspace_ci",
             "bundleIdentifier": "com.lixiaolai.janus.test-target",
-            "allowedOperations": ["workspace.read", "workspace.write"],
+            "allowedOperations": ["workspace.read", "workspace.write", "workspace.list", "workspace.stat"],
             "workspaceRoots": [ws_root],
         },
     ],
@@ -503,9 +542,17 @@ PY
 )"
 
     WORKSPACE_JSON="$(python3 - "${CLI_BIN}" "${SOCK_PATH}" "${WS_ROOT}" <<'PY'
-import base64, hashlib, json, subprocess, sys
+import base64, hashlib, json, os, subprocess, sys
 cli_bin, sock_path, ws_root = sys.argv[1:4]
-res = {"ok": False, "round_trip_match": False, "symlink_denied_ok": False, "symlink_detail_code": None}
+res = {
+    "ok": False,
+    "round_trip_match": False,
+    "list_ok": False,
+    "stat_ok": False,
+    "symlink_denied_ok": False,
+    "sensitive_denied_ok": False,
+    "symlink_detail_code": None,
+}
 try:
     probe = b"janus-phase-c-workspace-roundtrip\n"
     probe_b64 = base64.b64encode(probe).decode("ascii")
@@ -523,12 +570,44 @@ try:
     read_ok = (pr.returncode == 0 and or_obj.get("ok") is True and decoded == probe and rval.get("sha256") == probe_sha)
     res["round_trip_match"] = bool(write_ok and read_ok)
 
+    pl = subprocess.run([cli_bin, "call", "workspace.list", "--target", "workspace_ci", "--root", ws_root, "--path", ".", "--socket", sock_path], capture_output=True, text=True, timeout=10.0)
+    ol_obj = json.loads(pl.stdout.strip()) if pl.stdout.strip() else {}
+    lval = (ol_obj.get("payload") or {}).get("value") or {}
+    lnames = [e.get("name") for e in (lval.get("entries") or []) if isinstance(e, dict)]
+    res["list_ok"] = (pl.returncode == 0 and ol_obj.get("ok") is True and "probe.txt" in lnames)
+
+    pst = subprocess.run([cli_bin, "call", "workspace.stat", "--target", "workspace_ci", "--root", ws_root, "--path", "probe.txt", "--socket", sock_path], capture_output=True, text=True, timeout=10.0)
+    ost_obj = json.loads(pst.stdout.strip()) if pst.stdout.strip() else {}
+    stval = (ost_obj.get("payload") or {}).get("value") or {}
+    res["stat_ok"] = (pst.returncode == 0 and ost_obj.get("ok") is True and stval.get("isRegularFile") is True and stval.get("sha256") == probe_sha)
+
     ps = subprocess.run([cli_bin, "call", "workspace.read", "--target", "workspace_ci", "--root", ws_root, "--path", "escape.txt", "--socket", sock_path], capture_output=True, text=True, timeout=10.0)
     os_obj = json.loads(ps.stdout.strip()) if ps.stdout.strip() else {}
     serr = os_obj.get("error") or {}
     res["symlink_detail_code"] = serr.get("detailCode")
     res["symlink_denied_ok"] = (ps.returncode == 10 and os_obj.get("ok") is False and serr.get("code") == "POLICY_DENIED" and serr.get("detailCode") == "symlink_forbidden")
-    res["ok"] = bool(res["round_trip_match"] and res["symlink_denied_ok"])
+
+    # Sensitive path denials: .env, .git, Library/Application Support/Janus
+    env_file = os.path.join(ws_root, ".env")
+    with open(env_file, "w", encoding="utf-8") as fh:
+        fh.write("DENY_FIXTURE=1\n")
+    os.makedirs(os.path.join(ws_root, ".git"), exist_ok=True)
+    with open(os.path.join(ws_root, ".git", "config"), "w", encoding="utf-8") as fh:
+        fh.write("[core]\n")
+    os.makedirs(os.path.join(ws_root, "Library", "Application Support", "Janus"), exist_ok=True)
+    with open(os.path.join(ws_root, "Library", "Application Support", "Janus", "allowlist.json"), "w", encoding="utf-8") as fh:
+        fh.write("{}\n")
+
+    sens_ok = True
+    for rel_path in [".env", ".git/config", "Library/Application Support/Janus/allowlist.json"]:
+        p_sens = subprocess.run([cli_bin, "call", "workspace.read", "--target", "workspace_ci", "--root", ws_root, "--path", rel_path, "--socket", sock_path], capture_output=True, text=True, timeout=10.0)
+        o_sens = json.loads(p_sens.stdout.strip()) if p_sens.stdout.strip() else {}
+        e_sens = o_sens.get("error") or {}
+        if not (p_sens.returncode == 10 and o_sens.get("ok") is False and e_sens.get("code") == "POLICY_DENIED" and e_sens.get("detailCode") == "sensitive_path_forbidden"):
+            sens_ok = False
+    res["sensitive_denied_ok"] = sens_ok
+
+    res["ok"] = bool(res["round_trip_match"] and res["list_ok"] and res["stat_ok"] and res["symlink_denied_ok"] and res["sensitive_denied_ok"])
 except Exception:
     pass
 print(json.dumps(res))
@@ -538,17 +617,26 @@ PY
     SYNTHETIC_INPUT_JSON="$(python3 - "${CLI_BIN}" "${SOCK_PATH}" <<'PY'
 import json, subprocess, sys
 cli_bin, sock_path = sys.argv[1:3]
-res = {"ok": False, "hv_vmm_present": None, "result_code": None, "detail_code": None}
+res = {
+    "ok": False,
+    "hv_vmm_present": None,
+    "result_code": None,
+    "detail_code": None,
+    "bounds_denial_ok": False,
+    "bounds_result_code": None,
+    "bounds_detail_code": None,
+}
 try:
     hv = subprocess.run(["sysctl", "-n", "kern.hv_vmm_present"], capture_output=True, text=True, timeout=5.0)
     if hv.returncode == 0 and hv.stdout.strip().isdigit():
         res["hv_vmm_present"] = int(hv.stdout.strip())
     p = subprocess.run([cli_bin, "call", "input.send", "--target", "test_window", "--action", "key", "--key-code", "56", "--socket", sock_path], capture_output=True, text=True, timeout=10.0)
     obj = json.loads(p.stdout.strip()) if p.stdout.strip() else {}
+    key_ok = False
     if p.returncode == 0 and obj.get("ok") is True:
         payload = obj.get("payload") or {}
         if payload.get("type") == "input_send":
-            res["ok"] = True
+            key_ok = True
             res["result_code"] = "OK"
     else:
         err = obj.get("error") or {}
@@ -556,7 +644,115 @@ try:
         res["result_code"] = code
         res["detail_code"] = err.get("detailCode")
         if p.returncode == 11 and code == "PERMISSION_REQUIRED":
-            res["ok"] = True
+            key_ok = True
+
+    pb = subprocess.run([cli_bin, "call", "input.send", "--target", "test_window", "--action", "click", "--x", "16000", "--y", "16000", "--socket", sock_path], capture_output=True, text=True, timeout=10.0)
+    ob = json.loads(pb.stdout.strip()) if pb.stdout.strip() else {}
+    eb = ob.get("error") or {}
+    bcode = eb.get("code")
+    res["bounds_result_code"] = bcode
+    res["bounds_detail_code"] = eb.get("detailCode")
+    if pb.returncode == 10 and bcode == "POLICY_DENIED":
+        res["bounds_denial_ok"] = True
+    elif pb.returncode == 13 and bcode == "TARGET_UNAVAILABLE":
+        res["bounds_denial_ok"] = True
+    elif pb.returncode == 11 and bcode == "PERMISSION_REQUIRED":
+        res["bounds_denial_ok"] = True
+
+    res["ok"] = bool(key_ok and res["bounds_denial_ok"])
+except Exception:
+    pass
+print(json.dumps(res))
+PY
+)"
+
+    FLOCK_JSON="$(python3 - "${HOST_BIN}" "${CLI_BIN}" "${SOCK_PATH}" "${ALLOWLIST_PATH}" "${AUDIT_LOG}" <<'PY'
+import json, os, stat, subprocess, sys
+host_bin, cli_bin, sock_path, allowlist_path, audit_log = sys.argv[1:6]
+res = {"ok": False, "second_rc": None, "socket_intact": False, "primary_health_ok": False}
+try:
+    p2 = subprocess.run(
+        [host_bin, "--daemon-only", "--socket", sock_path, "--allowlist", allowlist_path, "--audit-log", audit_log],
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+    )
+    res["second_rc"] = p2.returncode
+    res["socket_intact"] = os.path.exists(sock_path) and stat.S_ISSOCK(os.stat(sock_path).st_mode)
+    ph = subprocess.run([cli_bin, "health", "--socket", sock_path], capture_output=True, text=True, timeout=10.0)
+    oh = json.loads(ph.stdout.strip()) if ph.stdout.strip() else {}
+    res["primary_health_ok"] = (ph.returncode == 0 and oh.get("ok") is True)
+    res["ok"] = bool(p2.returncode != 0 and res["socket_intact"] and res["primary_health_ok"])
+except Exception:
+    pass
+print(json.dumps(res))
+PY
+)"
+
+    CLI_ONBOARDING_JSON="$(python3 - "${CLI_BIN}" "${SOCK_PATH}" "${WORK_DIR}" "${ALLOWLIST_PATH}" <<'PY'
+import json, os, stat, subprocess, sys
+cli_bin, sock_path, work_dir, allowlist_path = sys.argv[1:5]
+res = {"ok": False, "help_ok": False, "allowlist_init_ok": False, "allowlist_add_ok": False, "allowlist_check_ok": False, "doctor_ok": False}
+try:
+    ph = subprocess.run([cli_bin, "--help"], capture_output=True, text=True, timeout=10.0)
+    res["help_ok"] = (ph.returncode == 0 and bool((ph.stdout or "").strip()))
+
+    al_path = os.path.join(work_dir, "cli-allowlist.json")
+    pi = subprocess.run([cli_bin, "allowlist", "init", "--path", al_path], capture_output=True, text=True, timeout=10.0)
+    mode_ok = os.path.isfile(al_path) and ((os.stat(al_path).st_mode & 0o777) == 0o600)
+    res["allowlist_init_ok"] = (pi.returncode == 0 and mode_ok)
+
+    pa = subprocess.run([cli_bin, "allowlist", "add", "--id", "ci_added", "--bundle", "com.example.Added", "--ops", "test_window.title,workspace.read", "--path", al_path], capture_output=True, text=True, timeout=10.0)
+    res["allowlist_add_ok"] = (pa.returncode == 0)
+
+    pc = subprocess.run([cli_bin, "allowlist", "check", "--path", al_path], capture_output=True, text=True, timeout=10.0)
+    oc = json.loads(pc.stdout.strip()) if pc.stdout.strip() else {}
+    res["allowlist_check_ok"] = (pc.returncode == 0 and oc.get("ok") is True)
+
+    pd = subprocess.run([cli_bin, "doctor", "--socket", sock_path, "--allowlist", allowlist_path], capture_output=True, text=True, timeout=10.0)
+    od = json.loads(pd.stdout.strip()) if pd.stdout.strip() else {}
+    h_val = (((od.get("health") or {}).get("payload") or {}).get("value")) or {}
+    tids = h_val.get("targetIds") if isinstance(h_val, dict) else None
+    res["doctor_ok"] = (pd.returncode == 0 and od.get("ok") is True and od.get("socketPresent") is True and isinstance(tids, list) and "test_window" in tids)
+
+    res["ok"] = bool(res["help_ok"] and res["allowlist_init_ok"] and res["allowlist_add_ok"] and res["allowlist_check_ok"] and res["doctor_ok"])
+except Exception:
+    pass
+print(json.dumps(res))
+PY
+)"
+
+    WINDOWS_CAPTURE_JSON="$(python3 - "${CLI_BIN}" "${SOCK_PATH}" "${WORK_DIR}" <<'PY'
+import json, os, subprocess, sys
+cli_bin, sock_path, work_dir = sys.argv[1:4]
+res = {"ok": False, "windows_list_ok": False, "windows_list_code": None, "capture_out_ok": False, "capture_code": None}
+try:
+    pw = subprocess.run([cli_bin, "call", "windows.list", "--target", "test_window", "--socket", sock_path], capture_output=True, text=True, timeout=10.0)
+    ow = json.loads(pw.stdout.strip()) if pw.stdout.strip() else {}
+    if pw.returncode == 0 and ow.get("ok") is True:
+        res["windows_list_code"] = "OK"
+        res["windows_list_ok"] = ((ow.get("payload") or {}).get("type") == "windows_list")
+    else:
+        ew = ow.get("error") or {}
+        res["windows_list_code"] = ew.get("code")
+        res["windows_list_ok"] = (pw.returncode == 11 and ew.get("code") == "PERMISSION_REQUIRED")
+
+    out_png = os.path.join(work_dir, "cap.png")
+    pc = subprocess.run([cli_bin, "call", "capture", "--target", "test_window", "--out", out_png, "--socket", sock_path], capture_output=True, text=True, timeout=10.0)
+    oc = json.loads(pc.stdout.strip()) if pc.stdout.strip() else {}
+    if pc.returncode == 0 and oc.get("ok") is True:
+        res["capture_code"] = "OK"
+        has_png = False
+        if os.path.isfile(out_png):
+            with open(out_png, "rb") as fh:
+                has_png = fh.read(8).startswith(b"\x89PNG\r\n\x1a\n")
+        res["capture_out_ok"] = has_png
+    else:
+        ec = oc.get("error") or {}
+        res["capture_code"] = ec.get("code")
+        res["capture_out_ok"] = (pc.returncode in (11, 13) and ec.get("code") in ("PERMISSION_REQUIRED", "TARGET_UNAVAILABLE") and not os.path.exists(out_png))
+
+    res["ok"] = bool(res["windows_list_ok"] and res["capture_out_ok"])
 except Exception:
     pass
 print(json.dumps(res))
@@ -707,13 +903,17 @@ python3 - \
   "${APPLE_EVENTS_JSON}" \
   "${WORKSPACE_JSON}" \
   "${LAUNCHER_JSON}" \
-  "${SYNTHETIC_INPUT_JSON}" <<'PY'
+  "${SYNTHETIC_INPUT_JSON}" \
+  "${FLOCK_JSON}" \
+  "${CLI_ONBOARDING_JSON}" \
+  "${WINDOWS_CAPTURE_JSON}" <<'PY'
 import json, sys
 (
     os_ver, os_build, kc, cs_ok, agent_raw, aqua_ok,
     lc_ok, h_ok, ug_ok, mcp_ok, peer_raw, rb_ok, prompts, tcc_rc, tcc_to, btm_raw,
-    sm_raw, attr_raw, ae_raw, ws_raw, launcher_raw, input_raw
-) = sys.argv[1:23]
+    sm_raw, attr_raw, ae_raw, ws_raw, launcher_raw, input_raw,
+    flock_raw, cli_onboard_raw, win_cap_raw
+) = sys.argv[1:26]
 def load_obj(raw, default):
     try:
         val = json.loads(raw)
@@ -729,6 +929,9 @@ ae_obj = load_obj(ae_raw, {"ok": False})
 ws_obj = load_obj(ws_raw, {"ok": False})
 launcher_obj = load_obj(launcher_raw, {"ok": False})
 input_obj = load_obj(input_raw, {"ok": False})
+flock_obj = load_obj(flock_raw, {"ok": False})
+cli_onboard_obj = load_obj(cli_onboard_raw, {"ok": False})
+win_cap_obj = load_obj(win_cap_raw, {"ok": False})
 tcc_rc_val = int(tcc_rc) if tcc_rc != "" else None
 prompts_val = int(prompts) if prompts != "" else None
 out = {
@@ -761,6 +964,9 @@ out = {
     "workspace_fs": ws_obj,
     "janus_launcher": launcher_obj,
     "synthetic_input": input_obj,
+    "flock_singleton": flock_obj,
+    "cli_onboarding": cli_onboard_obj,
+    "windows_and_capture": win_cap_obj,
 }
 print(json.dumps(out))
 PY
@@ -827,6 +1033,9 @@ else:
         (guest.get("workspace_fs") or {}).get("ok") is True,
         (guest.get("janus_launcher") or {}).get("ok") is True,
         (guest.get("synthetic_input") or {}).get("ok") is True,
+        (guest.get("flock_singleton") or {}).get("ok") is True,
+        (guest.get("cli_onboarding") or {}).get("ok") is True,
+        (guest.get("windows_and_capture") or {}).get("ok") is True,
     ])
     result_code = "OK" if all_ok else "FAIL"
 

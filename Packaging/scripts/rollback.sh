@@ -4,6 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 HOST_BUNDLE_ID="com.lixiaolai.janus.host"
+LAUNCHER_LABEL="com.lixiaolai.janus.launcher"
 
 SOCKET_ARG=()
 while [[ $# -gt 0 ]]; do
@@ -32,10 +33,14 @@ UID_VAL="$(id -u)"
 echo "Stopping LaunchAgent ${HOST_BUNDLE_ID} (if loaded)"
 launchctl bootout "gui/${UID_VAL}/${HOST_BUNDLE_ID}" >/dev/null 2>&1 || true
 
-echo "Stopping any leftover JanusHostApp owned by current user"
+echo "Stopping LaunchAgent ${LAUNCHER_LABEL} (if loaded)"
+launchctl bootout "gui/${UID_VAL}/${LAUNCHER_LABEL}" >/dev/null 2>&1 || true
+
+echo "Stopping any leftover JanusHostApp or janus-launcher owned by current user"
 pkill -u "${UID_VAL}" -x JanusHostApp >/dev/null 2>&1 || true
+pkill -u "${UID_VAL}" -x janus-launcher >/dev/null 2>&1 || true
 for _ in $(seq 1 30); do
-  if ! pgrep -u "${UID_VAL}" -x JanusHostApp >/dev/null 2>&1; then
+  if ! pgrep -u "${UID_VAL}" -x JanusHostApp >/dev/null 2>&1 && ! pgrep -u "${UID_VAL}" -x janus-launcher >/dev/null 2>&1; then
     break
   fi
   sleep 0.1
@@ -53,8 +58,12 @@ elif command -v janus >/dev/null 2>&1; then
 fi
 
 if [[ -z "${JANUS_BIN}" ]]; then
-  echo "error: neither ${REPO_ROOT}/dist/janus nor installed 'janus' found to confirm HOST_UNAVAILABLE" >&2
-  exit 1
+  if pgrep -u "${UID_VAL}" -x JanusHostApp >/dev/null 2>&1; then
+    echo "error: JanusHostApp is still running and no janus CLI binary was found" >&2
+    exit 1
+  fi
+  echo "Rollback complete: ${HOST_BUNDLE_ID} and ${LAUNCHER_LABEL} stopped, scoped TCC reset (janus binary already removed; skipped socket probe)."
+  exit 0
 fi
 
 set +e
@@ -72,4 +81,4 @@ if ! printf '%s' "${HEALTH_OUT}" | grep -q 'HOST_UNAVAILABLE'; then
   exit 1
 fi
 
-echo "Rollback complete: ${HOST_BUNDLE_ID} stopped, scoped TCC reset, health confirmed HOST_UNAVAILABLE (rc=${HEALTH_RC})."
+echo "Rollback complete: ${HOST_BUNDLE_ID} and ${LAUNCHER_LABEL} stopped, scoped TCC reset, health confirmed HOST_UNAVAILABLE (rc=${HEALTH_RC})."

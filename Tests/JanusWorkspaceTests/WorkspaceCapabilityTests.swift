@@ -137,14 +137,32 @@ final class WorkspaceCapabilityTests: XCTestCase {
             XCTAssertEqual((err as? CapabilityError)?.error.detailCode, "symlink_forbidden")
         }
 
-        // Symlinked root resolving to /etc refused after realpath
+        // Symlinked root resolving to /etc refused immediately by lstat.
         XCTAssertThrowsError(try reader.execute(
             request: JanusRequest(operation: JanusOperation.workspaceRead, params: ["target": target.id, "root": etcLink.path, "path": "hosts"]),
             target: target,
             deadline: .now() + .seconds(2)
         )) { err in
             XCTAssertEqual((err as? CapabilityError)?.error.code, .policyDenied)
-            XCTAssertEqual((err as? CapabilityError)?.error.detailCode, "workspace_root_denied")
+            XCTAssertEqual((err as? CapabilityError)?.error.detailCode, "symlink_forbidden")
+        }
+
+        // Symlinked root pointing to a benign directory is also refused by lstat.
+        let benignLink = root.appendingPathComponent("benign-root-link")
+        try FileManager.default.createSymbolicLink(atPath: benignLink.path, withDestinationPath: outside.path)
+        let symTarget = AllowlistTarget(
+            id: "ws-sym-root",
+            bundleIdentifier: "com.example.Workspace",
+            allowedOperations: [JanusOperation.workspaceRead],
+            workspaceRoots: [benignLink.path]
+        )
+        XCTAssertThrowsError(try reader.execute(
+            request: JanusRequest(operation: JanusOperation.workspaceRead, params: ["target": symTarget.id, "path": "secret.txt"]),
+            target: symTarget,
+            deadline: .now() + .seconds(2)
+        )) { err in
+            XCTAssertEqual((err as? CapabilityError)?.error.code, .policyDenied)
+            XCTAssertEqual((err as? CapabilityError)?.error.detailCode, "symlink_forbidden")
         }
 
         // Ensure outside secret was never modified
@@ -250,7 +268,21 @@ final class WorkspaceCapabilityTests: XCTestCase {
         )
         let reader = WorkspaceReadCapabilityProvider()
 
-        for sensitive in [".SSH/id_ed25519", ".GnuPG/secring.gpg", ".AWS/credentials", "library/keychains/login.keychain-db", "a/COM.APPLE.TCC/TCC.db"] {
+        for sensitive in [
+            ".SSH/id_ed25519",
+            ".GnuPG/secring.gpg",
+            ".AWS/credentials",
+            ".env",
+            ".ENV.local",
+            ".git/hooks/pre-commit",
+            ".Kube/config",
+            ".Docker/config.json",
+            ".NETRC",
+            "Library/Application Support/Janus/allowlist.json",
+            "library/logs/janus/audit.log",
+            "library/keychains/login.keychain-db",
+            "a/COM.APPLE.TCC/TCC.db",
+        ] {
             XCTAssertThrowsError(try reader.execute(
                 request: JanusRequest(operation: JanusOperation.workspaceRead, params: ["target": target.id, "path": sensitive]),
                 target: target,
@@ -261,7 +293,27 @@ final class WorkspaceCapabilityTests: XCTestCase {
             }
         }
 
-        for upperRoot in ["/private", "/var/db", "/private/var/root", "//System/Library", "/SYSTEM/Library", "/LIBRARY/Preferences", "/ETC/hosts", "/VAR", "/PRIVATE/VAR", "/tmp/.SSH", "/tmp/library/keychains"] {
+        for upperRoot in [
+            "/private",
+            "/var/db",
+            "/private/var/root",
+            "//System/Library",
+            "/SYSTEM/Library",
+            "/LIBRARY/Preferences",
+            "/ETC/hosts",
+            "/VAR",
+            "/PRIVATE/VAR",
+            "/tmp/.SSH",
+            "/tmp/.env",
+            "/tmp/.env.prod",
+            "/tmp/.GIT",
+            "/tmp/.kube",
+            "/tmp/.docker",
+            "/tmp/.netrc",
+            "/tmp/library/keychains",
+            "/tmp/Library/Application Support/Janus",
+            "/tmp/library/logs/janus",
+        ] {
             XCTAssertFalse(AllowlistLoader.isAllowedWorkspaceRoot(upperRoot), "Expected denied root: \(upperRoot)")
             let cfg = AllowlistConfig(
                 policyVersion: "v2",
@@ -275,6 +327,144 @@ final class WorkspaceCapabilityTests: XCTestCase {
             XCTAssertThrowsError(try AllowlistLoader.validate(cfg)) { err in
                 XCTAssertEqual(err as? AllowlistLoadError, .invalidField(name: "target.workspaceRoots", value: "denied_root"))
             }
+        }
+    }
+
+    func testHardlinkWriteRefusedAndListAndStatCapabilities() throws {
+        let root = try makeTempDir()
+        let outside = try makeTempDir()
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: outside)
+        }
+
+        let target = AllowlistTarget(
+            id: "ws-v030",
+            bundleIdentifier: "com.example.Workspace",
+            allowedOperations: [
+                JanusOperation.workspaceRead,
+                JanusOperation.workspaceWrite,
+                JanusOperation.workspaceList,
+                JanusOperation.workspaceStat,
+            ],
+            workspaceRoots: [root.path]
+        )
+
+        // Hardlink write refused
+        let outsideTarget = outside.appendingPathComponent("linked.txt")
+        let linkInside = root.appendingPathComponent("linked.txt")
+        try Data("KEEP_ME".utf8).write(to: outsideTarget)
+        XCTAssertEqual(link(outsideTarget.path, linkInside.path), 0)
+
+        let writer = WorkspaceWriteCapabilityProvider()
+        XCTAssertThrowsError(try writer.execute(
+            request: JanusRequest(
+                operation: JanusOperation.workspaceWrite,
+                params: [
+                    "target": target.id,
+                    "path": "linked.txt",
+                    "contentBase64": Data("OVERWRITE".utf8).base64EncodedString(),
+                ]
+            ),
+            target: target,
+            deadline: .now() + .seconds(2)
+        )) { err in
+            XCTAssertEqual((err as? CapabilityError)?.error.code, .policyDenied)
+            XCTAssertEqual((err as? CapabilityError)?.error.detailCode, "hardlink_forbidden")
+        }
+        XCTAssertEqual(try String(contentsOf: outsideTarget, encoding: .utf8), "KEEP_ME")
+
+        // Create files, dir, and symlink for workspace.list & workspace.stat
+        let sub = root.appendingPathComponent("alpha-dir")
+        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+        let helloData = Data("hello stat".utf8)
+        let helloSHA = SHA256.hash(data: helloData).map { String(format: "%02x", $0) }.joined()
+        try helloData.write(to: root.appendingPathComponent("b.txt"))
+        try FileManager.default.createSymbolicLink(atPath: root.appendingPathComponent("s.lnk").path, withDestinationPath: outsideTarget.path)
+
+        let lister = WorkspaceListCapabilityProvider()
+        let listRes = try lister.execute(
+            request: JanusRequest(operation: JanusOperation.workspaceList, params: ["target": target.id]),
+            target: target,
+            deadline: .now() + .seconds(2)
+        )
+        if case .workspaceList(let listed) = listRes.payload {
+            XCTAssertEqual(listed.relativePath, ".")
+            XCTAssertFalse(listed.truncated)
+            XCTAssertEqual(listed.entries.map(\.name), ["alpha-dir", "b.txt", "linked.txt", "s.lnk"])
+            XCTAssertTrue(listed.entries[0].isDirectory)
+            XCTAssertFalse(listed.entries[1].isDirectory)
+            XCTAssertEqual(listed.entries[1].size, Int64(helloData.count))
+            XCTAssertTrue(listed.entries[3].isSymlink)
+        } else {
+            XCTFail("Expected workspaceList payload")
+        }
+
+        // Bounded truncation at 256 entries
+        let manyDir = root.appendingPathComponent("many")
+        try FileManager.default.createDirectory(at: manyDir, withIntermediateDirectories: true)
+        for i in 0..<265 {
+            let name = String(format: "f-%03d", i)
+            try Data().write(to: manyDir.appendingPathComponent(name))
+        }
+        let truncRes = try lister.execute(
+            request: JanusRequest(operation: JanusOperation.workspaceList, params: ["target": target.id, "path": "many"]),
+            target: target,
+            deadline: .now() + .seconds(2)
+        )
+        if case .workspaceList(let listed) = truncRes.payload {
+            XCTAssertEqual(listed.entries.count, WorkspaceConstants.maxListEntries)
+            XCTAssertTrue(listed.truncated)
+            XCTAssertEqual(listed.entries.first?.name, "f-000")
+            XCTAssertEqual(listed.entries.last?.name, "f-255")
+        } else {
+            XCTFail("Expected workspaceList payload")
+        }
+
+        // workspace.stat for regular file, directory, symlink, and sensitive path
+        let statter = WorkspaceStatCapabilityProvider()
+        let fileStat = try statter.execute(
+            request: JanusRequest(operation: JanusOperation.workspaceStat, params: ["target": target.id, "path": "b.txt"]),
+            target: target,
+            deadline: .now() + .seconds(2)
+        )
+        if case .workspaceStat(let st) = fileStat.payload {
+            XCTAssertTrue(st.isRegularFile)
+            XCTAssertEqual(st.size, Int64(helloData.count))
+            XCTAssertEqual(st.sha256, helloSHA)
+            XCTAssertGreaterThan(st.mtime, 0)
+        } else {
+            XCTFail("Expected workspaceStat payload")
+        }
+
+        let dirStat = try statter.execute(
+            request: JanusRequest(operation: JanusOperation.workspaceStat, params: ["target": target.id, "path": "alpha-dir"]),
+            target: target,
+            deadline: .now() + .seconds(2)
+        )
+        if case .workspaceStat(let st) = dirStat.payload {
+            XCTAssertFalse(st.isRegularFile)
+            XCTAssertNil(st.sha256)
+        } else {
+            XCTFail("Expected workspaceStat payload")
+        }
+
+        XCTAssertThrowsError(try statter.execute(
+            request: JanusRequest(operation: JanusOperation.workspaceStat, params: ["target": target.id, "path": "s.lnk"]),
+            target: target,
+            deadline: .now() + .seconds(2)
+        )) { err in
+            XCTAssertEqual((err as? CapabilityError)?.error.code, .policyDenied)
+            XCTAssertEqual((err as? CapabilityError)?.error.detailCode, "symlink_forbidden")
+        }
+
+        XCTAssertThrowsError(try statter.execute(
+            request: JanusRequest(operation: JanusOperation.workspaceStat, params: ["target": target.id, "path": ".env.local"]),
+            target: target,
+            deadline: .now() + .seconds(2)
+        )) { err in
+            XCTAssertEqual((err as? CapabilityError)?.error.code, .policyDenied)
+            XCTAssertEqual((err as? CapabilityError)?.error.detailCode, "sensitive_path_forbidden")
         }
     }
 

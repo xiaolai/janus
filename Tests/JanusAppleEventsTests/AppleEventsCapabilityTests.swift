@@ -209,4 +209,33 @@ final class AppleEventsCapabilityTests: XCTestCase {
             }
         }
     }
+
+    func testGlobalPreflightReportsPerTargetUnknownInsteadOfGranted() {
+        let global = SystemAppleEventsPermissionChecker().checkPermission(bundleIdentifier: nil)
+        XCTAssertEqual(global.state, .unknown)
+        XCTAssertEqual(global.service, "Automation")
+        XCTAssertEqual(global.detailCode, "per_target_automation_only")
+
+        let perms = MockAEPermissionChecker()
+        perms.setState(.required)
+        let provider = AppleEventsCapabilityProvider(executor: MockAEExecutor(), permissionChecker: perms)
+        XCTAssertEqual(provider.preflight(for: target).state, .required)
+
+        // proc_not_found delegates cleanly through PolicyEngine to execute() (which re-checks permission).
+        perms.setState(.unknown, detailCode: "proc_not_found")
+        let notRunningPre = provider.preflight(for: target)
+        XCTAssertEqual(notRunningPre.state, .granted)
+        XCTAssertEqual(notRunningPre.detailCode, "proc_not_found")
+        XCTAssertEqual(
+            PolicyEngine.evaluate(
+                peerOK: 1,
+                reqValid: 1,
+                opKind: JanusOperation.opKind(for: JanusOperation.appleEventsQuery),
+                targetAllowed: 1,
+                sessionState: SessionState.unlockedAqua.rawValue,
+                tccState: notRunningPre.state.rawValue
+            ).allowed,
+            true
+        )
+    }
 }

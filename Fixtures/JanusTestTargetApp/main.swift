@@ -1,3 +1,5 @@
+import AppKit
+import Darwin
 import Foundation
 import SwiftUI
 
@@ -44,13 +46,11 @@ private final class TargetState: ObservableObject {
     @Published var toggleValue: Bool = false
 
     private let titleFile: String?
-    private let allowDuplicate: Bool
     private var pollTimer: DispatchSourceTimer?
 
     init(options: FixtureOptions) {
         self.windowTitle = options.title
         self.titleFile = options.titleFile
-        self.allowDuplicate = options.allowDuplicate
 
         if let titleFile = options.titleFile {
             let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.main)
@@ -77,8 +77,6 @@ private final class TargetState: ObservableObject {
             }
         }
     }
-
-    var fixtureAllowsDuplicate: Bool { allowDuplicate }
 }
 
 @main
@@ -87,6 +85,17 @@ struct JanusTestTargetApp: App {
 
     init() {
         let options = FixtureOptions.parse(arguments: CommandLine.arguments)
+        if !options.allowDuplicate {
+            let targetBundleID = Bundle.main.bundleIdentifier ?? "com.lixiaolai.janus.test-target"
+            let myPID = getpid()
+            let duplicates = NSRunningApplication.runningApplications(withBundleIdentifier: targetBundleID)
+                .filter { !$0.isTerminated && $0.processIdentifier > 0 && $0.processIdentifier != myPID }
+            if !duplicates.isEmpty {
+                let pids = duplicates.map { String($0.processIdentifier) }.joined(separator: ", ")
+                fputs("Refusing to launch duplicate instance of \(targetBundleID) (running pid: \(pids)); pass --allow-duplicate to override.\n", stderr)
+                Darwin.exit(1)
+            }
+        }
         _state = StateObject(wrappedValue: TargetState(options: options))
     }
 

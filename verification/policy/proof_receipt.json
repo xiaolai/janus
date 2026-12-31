@@ -1,18 +1,18 @@
 {
-  "cases": 1504,
+  "cases": 2432,
   "counts": {
-    "admission": 84,
+    "admission": 168,
     "circuit": 368,
     "identity": 108,
-    "policy": 728,
+    "policy": 1572,
     "readiness": 216
   },
   "inputs": {
     "BUILD.bazel": "c076eb5b7109d9fa211ec14c4a8d8711145f6dc1af9bbc820c0b59820060b314",
-    "oracle.py": "37ad6ab2fd6e5b4099dcc4fa6eb71fd1a2a0f1790c8505473a60e24be7cd210b",
+    "oracle.py": "6efb536e04d57395c42e92f3b2266fc6ad35cae9103c3bc3239c921c2f106938",
     "proofs/Lib.antt": "b510b8cf4edabe0bf22d3006b57470800382f56961590e5572493810c38efc7d",
-    "prove.py": "7f19fac83a156067b2ffd4360eac2f73d54786b57c1a59b8d318e3ebfa08a50c",
-    "src/main.rt": "a0e892f274647f36ba94416b1d655ab179c6d4885ec2bfc89c2720819fae306a"
+    "prove.py": "8b310b9d67a8dedf826b4fc91ad25c61620d6b55c10336f30e7d4f8077d26080",
+    "src/main.rt": "ef9a92e096e478266c0365927371c22b8d8c33bc60c51507534cd6546244739b"
   },
   "negative_controls": [
     {
@@ -31,6 +31,18 @@
       "clause": "tcc_state \u2261 2",
       "function": "policy_eval",
       "name": "policy_capture_expiring_bypass",
+      "rejected": true
+    },
+    {
+      "clause": "op_kind \u2261 6",
+      "function": "policy_eval",
+      "name": "policy_headless_denied_gui_absent",
+      "rejected": true
+    },
+    {
+      "clause": "12 \u2264 op_kind",
+      "function": "policy_eval",
+      "name": "policy_unknown_op12_allowed",
       "rejected": true
     },
     {
@@ -59,11 +71,11 @@
     }
   ],
   "oracle_passed": true,
-  "postconditions": 71,
+  "postconditions": 72,
   "proof_escapes": 0,
   "prover_available": true,
   "rattle_sha": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
   "result": "PROVED",
   "total_functions": 5,
-  "vectors_sha256": "ed690aa4149cdbb198a4326d687e82f164879ad5faefcb5b2d10624ce4c5a8c1"
+  "vectors_sha256": "3e5c5cdbd5dd363cc6bf02936df1626d6c43ad4489029e92c22234883da9e90b"
 }

@@ -113,7 +113,7 @@ public enum PolicyEngine {
         if reqValid != 1 {
             return PolicyEvalResult(allowed: false, errorCode: JanusErrorCode.invalidRequest.numericCode, controlLane: false)
         }
-        if opKind >= 5 {
+        if opKind >= 12 {
             return PolicyEvalResult(allowed: false, errorCode: JanusErrorCode.policyDenied.numericCode, controlLane: false)
         }
         if opKind <= 1 {
@@ -124,6 +124,9 @@ public enum PolicyEngine {
         }
         if sessionState > SessionState.guiAbsent.rawValue {
             return PolicyEvalResult(allowed: false, errorCode: JanusErrorCode.invalidRequest.numericCode, controlLane: false)
+        }
+        if opKind == 6 || opKind == 7 || opKind == 10 || opKind == 11 {
+            return PolicyEvalResult(allowed: true, errorCode: JanusErrorCode.okCode, controlLane: false)
         }
         if sessionState == SessionState.guiAbsent.rawValue {
             return PolicyEvalResult(allowed: false, errorCode: JanusErrorCode.guiAbsent.numericCode, controlLane: false)
@@ -238,7 +241,7 @@ public enum AdmissionGate {
         if opKind <= 1 {
             return AdmissionResult(allowed: true, errorCode: JanusErrorCode.okCode)
         }
-        if opKind >= 5 {
+        if opKind >= 12 {
             return AdmissionResult(allowed: false, errorCode: JanusErrorCode.policyDenied.numericCode)
         }
         if cbState == CircuitState.open.rawValue || cbState >= 3 {

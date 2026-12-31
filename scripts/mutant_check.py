@@ -3,7 +3,7 @@
 
 Copies the repository (excluding .build, dist, .git, .wt, .swiftpm) into an
 isolated temporary directory, runs a baseline test pass to warm an isolated
-scratch --build-path, then applies 14 explicit compile-valid semantic mutants
+scratch --build-path, then applies 16 explicit compile-valid semantic mutants
 covering all 5 formally proved policy functions plus Allowlist/AuditLog guards,
 asserting 100% kill rate (0 survived, 0 build_failed, 0 timeout).
 """
@@ -50,6 +50,18 @@ MUTANTS: tuple[MutantSpec, ...] = (
         "Sources/JanusPolicy/PolicyModels.swift",
         "if targetAllowed != 1 {\n            return PolicyEvalResult(allowed: false, errorCode: JanusErrorCode.policyDenied.numericCode, controlLane: false)\n        }",
         "if targetAllowed != 1 {\n            return PolicyEvalResult(allowed: true, errorCode: JanusErrorCode.okCode, controlLane: false)\n        }",
+    ),
+    MutantSpec(
+        "policy_unknown_op12_allowed",
+        "Sources/JanusPolicy/PolicyModels.swift",
+        "if opKind >= 12 {\n            return PolicyEvalResult(allowed: false, errorCode: JanusErrorCode.policyDenied.numericCode, controlLane: false)\n        }",
+        "if opKind >= 13 {\n            return PolicyEvalResult(allowed: false, errorCode: JanusErrorCode.policyDenied.numericCode, controlLane: false)\n        }",
+    ),
+    MutantSpec(
+        "policy_headless_denied_gui_absent",
+        "Sources/JanusPolicy/PolicyModels.swift",
+        "if opKind == 6 || opKind == 7 || opKind == 10 || opKind == 11 {\n            return PolicyEvalResult(allowed: true, errorCode: JanusErrorCode.okCode, controlLane: false)\n        }",
+        "if opKind == 6 || opKind == 7 || opKind == 10 || opKind == 11 {\n            return PolicyEvalResult(allowed: false, errorCode: JanusErrorCode.guiAbsent.numericCode, controlLane: false)\n        }",
     ),
     MutantSpec(
         "policy_capture_expiring_bypass",

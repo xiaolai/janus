@@ -38,6 +38,8 @@ swift_ver = match.group(1)
 with (root / "Packaging/Info.plist").open("rb") as fh:
     plist_data = plistlib.load(fh)
 plist_ver = str(plist_data.get("CFBundleShortVersionString", ""))
+bundle_ver = str(plist_data.get("CFBundleVersion", ""))
+icon_file = str(plist_data.get("CFBundleIconFile", ""))
 
 if not (version_txt == swift_ver == plist_ver):
     print(
@@ -47,7 +49,44 @@ if not (version_txt == swift_ver == plist_ver):
     )
     sys.exit(1)
 
-print(f"VERSION parity OK: {version_txt}")
+if not bundle_ver.isdigit() or int(bundle_ver) < 4:
+    print(
+        f"error: expected CFBundleVersion >= 4 for v0.3.0+, got {bundle_ver!r}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+if icon_file != "JanusHost" or not (root / "Packaging/Resources/JanusHost.icns").is_file():
+    print(
+        f"error: invalid icon config (CFBundleIconFile={icon_file!r}, "
+        f"icns_exists={(root / 'Packaging/Resources/JanusHost.icns').is_file()})",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+feed_url = plist_data.get("SUFeedURL")
+pub_key = plist_data.get("SUPublicEDKey")
+req_signed = plist_data.get("SURequireSignedFeed")
+verify_before = plist_data.get("SUVerifyUpdateBeforeExtraction")
+
+if (
+    not isinstance(feed_url, str)
+    or not feed_url.startswith("https://")
+    or not isinstance(pub_key, str)
+    or not pub_key.strip()
+    or req_signed is not True
+    or verify_before is not True
+):
+    print(
+        f"error: Sparkle Info.plist security keys invalid: "
+        f"SUFeedURL={feed_url!r}, SUPublicEDKey_present={bool(pub_key)}, "
+        f"SURequireSignedFeed={req_signed!r}, SUVerifyUpdateBeforeExtraction={verify_before!r}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+print(f"VERSION parity OK: {version_txt} (build {bundle_ver})")
+print("Sparkle plist check OK")
 PY
 
 echo "==> [2/6] Running swift test"
@@ -69,7 +108,7 @@ swift build -c release ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}
 
 echo "==> [5/6] Checking privilege-boundary linkages (otool -L)"
 BIN_DIR="$(swift build -c release ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} --show-bin-path)"
-FORBIDDEN_FW_RE='/(Sparkle|AppKit|ApplicationServices|ScreenCaptureKit)\.framework/'
+FORBIDDEN_FW_RE='/(Sparkle|AppKit|ApplicationServices|ScreenCaptureKit|OSAKit|CoreGraphics)\.framework/'
 for bin_name in janus janus-mcp janus-launcher; do
   bin_path="${BIN_DIR}/${bin_name}"
   if [[ ! -x "${bin_path}" ]]; then
@@ -77,7 +116,7 @@ for bin_name in janus janus-mcp janus-launcher; do
     exit 1
   fi
   if otool -L "${bin_path}" | grep -E "${FORBIDDEN_FW_RE}" >/dev/null; then
-    echo "error: forbidden UI/TCC framework linked by ${bin_path}:" >&2
+    echo "error: forbidden GUI/TCC/auto-update framework linked by ${bin_path}:" >&2
     otool -L "${bin_path}" | grep -E "${FORBIDDEN_FW_RE}" >&2
     exit 1
   fi

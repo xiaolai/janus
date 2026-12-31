@@ -59,8 +59,8 @@ public struct SystemAppleEventsPermissionChecker: AppleEventsPermissionChecker {
 
     public func checkPermission(bundleIdentifier: String?) -> CapabilityPreflight {
         guard let bundleIdentifier else {
-            // Automation permission on macOS is strictly per-target app; global readiness has no single bit.
-            return CapabilityPreflight(state: .granted, service: "Automation")
+            // Automation permission on macOS is strictly per-target app; never report global `.granted`.
+            return CapabilityPreflight(state: .unknown, service: "Automation", detailCode: "per_target_automation_only")
         }
         guard AllowlistLoader.isSafeToken(bundleIdentifier, maxLength: 128) else {
             return CapabilityPreflight(state: .unknown, service: "Automation", detailCode: "invalid_bundle_identifier")
@@ -285,6 +285,16 @@ public final class AppleEventsCapabilityProvider: CapabilityProvider {
 
     public func preflight() -> CapabilityPreflight {
         permissionChecker.checkPermission(bundleIdentifier: nil)
+    }
+
+    public func preflight(for target: AllowlistTarget) -> CapabilityPreflight {
+        let pre = permissionChecker.checkPermission(bundleIdentifier: target.bundleIdentifier)
+        // Closed target apps return procNotFound (-600); delegate to execute(), which re-checks
+        // checkPermission before serving running_state=false or TARGET_UNAVAILABLE without calling OSAKit.
+        if Self.isProcNotFound(pre) {
+            return CapabilityPreflight(state: .granted, service: pre.service, detailCode: pre.detailCode)
+        }
+        return pre
     }
 
     public func execute(

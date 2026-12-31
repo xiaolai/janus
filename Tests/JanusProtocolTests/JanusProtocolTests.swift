@@ -146,18 +146,49 @@ final class JanusProtocolTests: XCTestCase {
         )
         XCTAssertEqual(treeDecoded, treeResp)
 
-        // New Phase C operation kinds map to worker lane (2), unknown stays 5.
-        XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.appleEventsQuery), 2)
-        XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.workspaceRead), 2)
-        XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.workspaceWrite), 2)
-        XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.inputSend), 2)
-        XCTAssertEqual(JanusOperation.opKind(for: "nonexistent.op"), 5)
+        // Expanded v0.3.0 operation kinds map to canonical 0..11, unknown stays 12.
+        XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.health), 0)
+        XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.capabilitiesList), 1)
+        XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.testWindowTitle), 2)
+        XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.axTree), 3)
+        XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.capture), 4)
+        XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.appleEventsQuery), 5)
+        XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.workspaceRead), 6)
+        XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.workspaceWrite), 7)
+        XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.inputSend), 8)
+        XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.windowsList), 9)
+        XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.workspaceList), 10)
+        XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.workspaceStat), 11)
+        XCTAssertEqual(JanusOperation.opKind(for: "nonexistent.op"), 12)
+
+        // Backwards-compatible HealthReport decode when targetIds is absent.
+        let legacyHealthJSON = Data(#"{"status":"ok","hostVersion":"0.2.1","policyVersion":"v1","uptimeMs":5,"openBreakers":[]}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(HealthReport.self, from: legacyHealthJSON)
+        XCTAssertEqual(decodedLegacy.targetIds, [])
+
+        // AXTreeNode stable ref roundtrip.
+        let refNode = AXTreeNode(
+            ref: "0/1/2",
+            identifier: "btn.ok",
+            title: "OK",
+            role: "AXButton",
+            bounds: AXBounds(x: 1, y: 2, width: 30, height: 20),
+            isEnabled: true,
+            hasKeyboardFocus: false
+        )
+        let refResp = JanusResponse.success(requestId: "r-ref", operation: JanusOperation.axTree, policyVersion: "v3", durationMs: 1, payload: .axTree(refNode))
+        let refDecoded = try FrameCodec.decodeJSON(JanusResponse.self, from: try FrameCodec.decodeFrame(from: try FrameCodec.encodeJSON(refResp)).payload)
+        XCTAssertEqual(refDecoded, refResp)
 
         let payloads: [JanusPayload] = [
             .appleEventsQuery(AppleEventsQueryResult(targetId: "t1", queryId: "running_state", value: "true", cached: false)),
             .workspaceRead(WorkspaceReadResult(targetId: "t1", relativePath: "a.txt", bytes: 2, sha256: String(repeating: "a", count: 64), contentBase64: "aGk=")),
             .workspaceWrite(WorkspaceWriteResult(targetId: "t1", relativePath: "a.txt", bytes: 2, sha256: String(repeating: "a", count: 64))),
+            .workspaceList(WorkspaceListResult(targetId: "t1", relativePath: ".", entries: [WorkspaceListEntry(name: "a.txt", isDirectory: false, isSymlink: false, size: 2)], truncated: false)),
+            .workspaceStat(WorkspaceStatResult(targetId: "t1", relativePath: "a.txt", size: 2, sha256: String(repeating: "b", count: 64), isRegularFile: true, mtime: 1234.5)),
+            .windowsList(WindowsListResult(targetId: "t1", pid: 42, launchGeneration: "42-1", windows: [WindowListEntry(windowId: 99, title: "Main", bounds: AXBounds(x: 0, y: 0, width: 800, height: 600), isOnScreen: true)])),
             .inputSend(InputSendResult(targetId: "t1", action: "click", eventsSent: 2)),
+            .health(HealthReport(status: "ok", hostVersion: "0.2.1", policyVersion: "v3", uptimeMs: 10, openBreakers: [], targetIds: ["alpha", "beta"])),
         ]
         for payload in payloads {
             let r = JanusResponse.success(requestId: "r-c", operation: JanusOperation.health, policyVersion: "v2", durationMs: 1, payload: payload)

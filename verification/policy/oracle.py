@@ -32,6 +32,16 @@ OP_CAPABILITIES_LIST = 1
 OP_TEST_WINDOW_TITLE = 2
 OP_AX_TREE = 3
 OP_CAPTURE = 4
+OP_APPLE_EVENTS_QUERY = 5
+OP_WORKSPACE_READ = 6
+OP_WORKSPACE_WRITE = 7
+OP_INPUT_SEND = 8
+OP_WINDOWS_LIST = 9
+OP_WORKSPACE_LIST = 10
+OP_WORKSPACE_STAT = 11
+OP_UNKNOWN_FIRST = 12
+HEADLESS_OPS = frozenset({OP_WORKSPACE_READ, OP_WORKSPACE_WRITE, OP_WORKSPACE_LIST, OP_WORKSPACE_STAT})
+GUI_OPS = frozenset({OP_TEST_WINDOW_TITLE, OP_AX_TREE, OP_CAPTURE, OP_APPLE_EVENTS_QUERY, OP_INPUT_SEND, OP_WINDOWS_LIST})
 
 # session_state constants
 SES_UNLOCKED_AQUA = 0
@@ -71,7 +81,7 @@ def ref_policy_eval(peer_ok, req_valid, op_kind, target_allowed, session_state, 
         return (0, ERR_PEER_REJECTED, 0)
     if req_valid != 1:
         return (0, ERR_INVALID_REQUEST, 0)
-    if op_kind >= 5:
+    if op_kind >= OP_UNKNOWN_FIRST:
         return (0, ERR_POLICY_DENIED, 0)
     if op_kind <= OP_CAPABILITIES_LIST:
         return (1, ERR_OK, 1)
@@ -79,6 +89,8 @@ def ref_policy_eval(peer_ok, req_valid, op_kind, target_allowed, session_state, 
         return (0, ERR_POLICY_DENIED, 0)
     if session_state > SES_GUI_ABSENT:
         return (0, ERR_INVALID_REQUEST, 0)
+    if op_kind in HEADLESS_OPS:
+        return (1, ERR_OK, 0)
     if session_state == SES_GUI_ABSENT:
         return (0, ERR_GUI_ABSENT, 0)
     if session_state == SES_LOCKED_AQUA:
@@ -127,7 +139,7 @@ def ref_circuit_step(cur_state, event, fail_count, threshold, backoff_elapsed):
 def ref_admission_gate(op_kind, in_flight, cb_state):
     if op_kind <= OP_CAPABILITIES_LIST:
         return (1, ERR_OK)
-    if op_kind >= 5:
+    if op_kind >= OP_UNKNOWN_FIRST:
         return (0, ERR_POLICY_DENIED)
     if cb_state == CB_OPEN or cb_state >= 3:
         return (0, ERR_TARGET_DEGRADED)
@@ -167,10 +179,10 @@ def ref_readiness_step(session_state, ax_trust, sck_state, open_breakers):
 def build_cases():
     cases = []
 
-    # policy_eval: 2 * 2 * 6 * 2 * 3 * 5 + 8 sentinels = 728
+    # policy_eval: 2 * 2 * 13 * 2 * 3 * 5 + 12 sentinels = 1572
     for peer_ok in range(2):
         for req_valid in range(2):
-            for op_kind in range(6):
+            for op_kind in range(13):
                 for target_allowed in range(2):
                     for session_state in range(3):
                         for tcc_state in range(5):
@@ -179,12 +191,16 @@ def build_cases():
     for inp in (
         [2, 1, 0, 1, 0, 0],
         [1, 2, 0, 1, 0, 0],
-        [1, 1, 6, 1, 0, 0],
+        [1, 1, 13, 1, 0, 0],
         [1, 1, 2, 2, 0, 0],
         [1, 1, 2, 1, 3, 0],
+        [1, 1, 6, 1, 3, 0],
         [1, 1, 2, 1, 0, 5],
         [1, 1, 4, 1, 0, 5],
-        [2, 2, 9, 2, 9, 9],
+        [1, 1, 5, 1, 0, 5],
+        [1, 1, 8, 1, 0, 5],
+        [1, 1, 9, 1, 0, 5],
+        [2, 2, 19, 2, 9, 9],
     ):
         cases.append(("policy", inp, list(ref_policy_eval(*inp))))
 
@@ -208,8 +224,8 @@ def build_cases():
     ):
         cases.append(("circuit", inp, list(ref_circuit_step(*inp))))
 
-    # admission_gate: 7 * 3 * 4 = 84
-    for op_kind in range(7):
+    # admission_gate: 14 * 3 * 4 = 168
+    for op_kind in range(14):
         for in_flight in range(3):
             for cb_state in range(4):
                 inp = [op_kind, in_flight, cb_state]
@@ -246,7 +262,7 @@ def verify_oracle_invariants(cases):
                 assert (allowed, err, lane) == (0, ERR_PEER_REJECTED, 0)
             elif req_valid != 1:
                 assert (allowed, err, lane) == (0, ERR_INVALID_REQUEST, 0)
-            elif op_kind >= 5:
+            elif op_kind >= OP_UNKNOWN_FIRST:
                 assert (allowed, err, lane) == (0, ERR_POLICY_DENIED, 0)
             elif op_kind <= 1:
                 assert (allowed, err, lane) == (1, ERR_OK, 1)
@@ -256,6 +272,8 @@ def verify_oracle_invariants(cases):
                     assert (allowed, err) == (0, ERR_POLICY_DENIED)
                 elif session_state > 2:
                     assert (allowed, err) == (0, ERR_INVALID_REQUEST)
+                elif op_kind in HEADLESS_OPS:
+                    assert (allowed, err) == (1, ERR_OK)
                 elif session_state == 2:
                     assert (allowed, err) == (0, ERR_GUI_ABSENT)
                 elif session_state == 1:
@@ -300,7 +318,7 @@ def verify_oracle_invariants(cases):
             assert (allowed == 1) == (err == ERR_OK)
             if op_kind <= 1:
                 assert (allowed, err) == (1, ERR_OK)
-            elif op_kind >= 5:
+            elif op_kind >= OP_UNKNOWN_FIRST:
                 assert (allowed, err) == (0, ERR_POLICY_DENIED)
             elif cb_state == 1 or cb_state >= 3:
                 assert (allowed, err) == (0, ERR_TARGET_DEGRADED)
@@ -348,6 +366,16 @@ def verify_oracle_invariants(cases):
     assert ref_policy_eval(1, 1, 0, 0, 2, 4) == (1, ERR_OK, 1)
     assert ref_policy_eval(1, 1, 4, 1, 0, 2) == (0, ERR_APPROVAL_EXPIRING, 0)
     assert ref_policy_eval(1, 1, 2, 1, 0, 2) == (1, ERR_OK, 0)
+    assert ref_policy_eval(1, 1, OP_APPLE_EVENTS_QUERY, 1, 0, TCC_REQUIRED) == (0, ERR_PERMISSION_REQUIRED, 0)
+    assert ref_policy_eval(1, 1, OP_APPLE_EVENTS_QUERY, 1, 0, TCC_UNKNOWN) == (0, ERR_PERMISSION_UNKNOWN, 0)
+    assert ref_policy_eval(1, 1, OP_APPLE_EVENTS_QUERY, 1, 2, TCC_GRANTED) == (0, ERR_GUI_ABSENT, 0)
+    assert ref_policy_eval(1, 1, OP_INPUT_SEND, 1, 1, TCC_GRANTED) == (0, ERR_SESSION_LOCKED, 0)
+    assert ref_policy_eval(1, 1, OP_WINDOWS_LIST, 1, 0, TCC_REQUIRED) == (0, ERR_PERMISSION_REQUIRED, 0)
+    assert ref_policy_eval(1, 1, OP_WORKSPACE_READ, 1, 2, TCC_UNKNOWN) == (1, ERR_OK, 0)
+    assert ref_policy_eval(1, 1, OP_WORKSPACE_WRITE, 1, 2, TCC_REQUIRED) == (1, ERR_OK, 0)
+    assert ref_policy_eval(1, 1, OP_WORKSPACE_LIST, 1, 1, TCC_UNKNOWN) == (1, ERR_OK, 0)
+    assert ref_policy_eval(1, 1, OP_WORKSPACE_STAT, 1, 2, TCC_PICKER_STALLED) == (1, ERR_OK, 0)
+    assert ref_policy_eval(1, 1, OP_UNKNOWN_FIRST, 1, 0, 0) == (0, ERR_POLICY_DENIED, 0)
     assert ref_circuit_step(CB_CLOSED, CEV_HANG_FAILURE, 2, 3, 0) == (1, CB_OPEN, 3, ERR_OK)
     assert ref_circuit_step(CB_CLOSED, CEV_HANG_FAILURE, 0, 0, 0) == (0, CB_OPEN, 0, ERR_TARGET_DEGRADED)
     assert ref_circuit_step(CB_OPEN, CEV_TICK, 3, 3, 0) == (1, CB_OPEN, 3, ERR_TARGET_DEGRADED)

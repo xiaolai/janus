@@ -67,8 +67,9 @@ SRC_HOST_APP="${DIST_DIR}/JanusHost.app"
 SRC_TEST_APP="${DIST_DIR}/JanusTestTargetApp.app"
 SRC_CLI="$(resolve_bin "${DIST_DIR}/janus" "${DIST_DIR}/bin/janus")"
 SRC_MCP="$(resolve_bin "${DIST_DIR}/janus-mcp" "${DIST_DIR}/bin/janus-mcp")"
+SRC_LAUNCHER="$(resolve_bin "${DIST_DIR}/janus-launcher" "${DIST_DIR}/bin/janus-launcher")"
 
-for req in "${SRC_HOST_APP}/Contents/MacOS/JanusHostApp" "${SRC_TEST_APP}/Contents/MacOS/JanusTestTargetApp" "${SRC_CLI}" "${SRC_MCP}"; do
+for req in "${SRC_HOST_APP}/Contents/MacOS/JanusHostApp" "${SRC_TEST_APP}/Contents/MacOS/JanusTestTargetApp" "${SRC_CLI}" "${SRC_MCP}" "${SRC_LAUNCHER}"; do
   if [[ ! -x "${req}" ]]; then
     echo "error: missing required executable: ${req}" >&2
     exit 1
@@ -110,6 +111,9 @@ cleanup() {
     launchctl bootout "gui/${UID_VAL}/${HOST_LABEL}" >/dev/null 2>&1 || true
     HOST_LOADED=0
   fi
+  if [[ -n "${WS_BASE:-}" && -d "${WS_BASE}" ]]; then
+    rm -rf "${WS_BASE}"
+  fi
   if [[ -n "${TMP_ROOT}" && -d "${TMP_ROOT}" ]]; then
     rm -rf "${TMP_ROOT}"
   fi
@@ -129,12 +133,14 @@ cp -R "${SRC_HOST_APP}" "${TMP_ROOT}/JanusHost.app"
 cp -R "${SRC_TEST_APP}" "${TMP_ROOT}/JanusTestTargetApp.app"
 cp -f "${SRC_CLI}" "${STAGE_BIN}/janus"
 cp -f "${SRC_MCP}" "${STAGE_BIN}/janus-mcp"
-chmod 755 "${STAGE_BIN}/janus" "${STAGE_BIN}/janus-mcp"
+cp -f "${SRC_LAUNCHER}" "${STAGE_BIN}/janus-launcher"
+chmod 755 "${STAGE_BIN}/janus" "${STAGE_BIN}/janus-mcp" "${STAGE_BIN}/janus-launcher"
 
 HOST_BIN="${TMP_ROOT}/JanusHost.app/Contents/MacOS/JanusHostApp"
 TEST_BIN="${TMP_ROOT}/JanusTestTargetApp.app/Contents/MacOS/JanusTestTargetApp"
 CLI_BIN="${STAGE_BIN}/janus"
 MCP_BIN="${STAGE_BIN}/janus-mcp"
+LAUNCHER_BIN="${STAGE_BIN}/janus-launcher"
 
 SOCK_PATH="${TMP_ROOT}/j.sock"
 if [[ ${#SOCK_PATH} -ge 104 ]]; then
@@ -142,25 +148,46 @@ if [[ ${#SOCK_PATH} -ge 104 ]]; then
   exit 1
 fi
 
+WS_BASE="$(mktemp -d "${TMPDIR:-/tmp}/janus-acc-ws.${RAND_TAG}.XXXXXX")"
+chmod 700 "${WS_BASE}"
+mkdir -p "${WS_BASE}/ws"
+chmod 700 "${WS_BASE}/ws"
+WS_ROOT="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${WS_BASE}/ws")"
+
 ALLOWLIST_PATH="${TMP_ROOT}/allowlist.json"
 AUDIT_LOG="${TMP_ROOT}/audit.log"
 HOST_PLIST="${TMP_ROOT}/${HOST_LABEL}.plist"
 TARGET_PLIST="${TMP_ROOT}/${TARGET_LABEL}.plist"
 TITLE_FILE="${TMP_ROOT}/target-title.txt"
 
-cat > "${ALLOWLIST_PATH}" <<'JSON'
-{
-  "version": 1,
-  "policyVersion": "v1-gui-launchd",
-  "targets": [
-    {
-      "id": "test_window",
-      "bundleIdentifier": "com.lixiaolai.janus.test-target",
-      "allowedOperations": ["test_window.title", "ax.tree", "capture"]
-    }
-  ]
+python3 - "${ALLOWLIST_PATH}" "${WS_ROOT}" <<'PY'
+import json, os, sys
+allowlist_path, ws_root = sys.argv[1:3]
+cfg = {
+    "version": 1,
+    "policyVersion": "v1-gui-launchd",
+    "targets": [
+        {
+            "id": "test_window",
+            "bundleIdentifier": "com.lixiaolai.janus.test-target",
+            "allowedOperations": ["test_window.title", "ax.tree", "windows.list", "capture", "input.send"],
+            "allowSyntheticInput": True,
+        },
+        {
+            "id": "workspace_acc",
+            "bundleIdentifier": "com.lixiaolai.janus.test-target",
+            "allowedOperations": ["workspace.read", "workspace.write", "workspace.list", "workspace.stat"],
+            "workspaceRoots": [ws_root],
+        },
+    ],
 }
-JSON
+fd = os.open(allowlist_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+try:
+    os.fchmod(fd, 0o600)
+    os.write(fd, json.dumps(cfg).encode("utf-8"))
+finally:
+    os.close(fd)
+PY
 chmod 600 "${ALLOWLIST_PATH}"
 : > "${AUDIT_LOG}"
 chmod 600 "${AUDIT_LOG}"
@@ -228,12 +255,17 @@ python3 - \
   "${HOST_BIN}" \
   "${CLI_BIN}" \
   "${MCP_BIN}" \
+  "${LAUNCHER_BIN}" \
+  "${ALLOWLIST_PATH}" \
+  "${WS_ROOT}" \
+  "${AUDIT_LOG}" \
   "${SOCK_PATH}" \
   "${ALLOW_ADHOC_DEV}" \
   "${OUT_RECEIPT}" \
   "${COMMIT_SHA}" \
   "${OS_VERSION}" \
   "${OS_BUILD}" <<'PY'
+import hashlib
 import json
 import math
 import os
@@ -242,6 +274,7 @@ import re
 import secrets
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -258,13 +291,17 @@ import time
     host_bin,
     cli_bin,
     mcp_bin,
+    launcher_bin,
+    allowlist_path,
+    ws_root,
+    audit_log,
     sock_path,
     allow_adhoc_str,
     out_receipt,
     commit_sha,
     os_version,
     os_build,
-) = sys.argv[1:17]
+) = sys.argv[1:21]
 
 allow_adhoc = allow_adhoc_str == "1"
 checks = {}
@@ -600,6 +637,159 @@ checks["05_mcp_and_peer_reject"] = {"passed": ok_5, "mcp_ok": mcp_ok, "peer_ok":
 if not ok_5:
     failures.append(f"05_mcp_and_peer_reject failed: mcp={mcp_ok} peer={peer_ok}")
 
+# 7. v0.3.0 flock dual-instance rejection + CLI onboarding (--help, allowlist init|add|check, doctor)
+flock_second_rc = None
+flock_sock_intact = False
+try:
+    p2 = subprocess.run(
+        [host_bin, "--daemon-only", "--socket", sock_path, "--allowlist", allowlist_path, "--audit-log", audit_log],
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+    )
+    flock_second_rc = p2.returncode
+    flock_sock_intact = os.path.exists(sock_path) and stat.S_ISSOCK(os.stat(sock_path).st_mode)
+except Exception:
+    flock_second_rc = None
+
+p_help = subprocess.run([cli_bin, "--help"], capture_output=True, text=True, timeout=10.0)
+help_ok = p_help.returncode == 0 and bool((p_help.stdout or "").strip())
+
+cli_al = os.path.join(tmp_root, "cli-allowlist.json")
+p_init = subprocess.run([cli_bin, "allowlist", "init", "--path", cli_al], capture_output=True, text=True, timeout=10.0)
+init_ok = p_init.returncode == 0 and os.path.isfile(cli_al) and ((os.stat(cli_al).st_mode & 0o777) == 0o600)
+p_add = subprocess.run(
+    [cli_bin, "allowlist", "add", "--id", "acc_added", "--bundle", "com.example.Added", "--ops", "test_window.title,workspace.read", "--path", cli_al],
+    capture_output=True,
+    text=True,
+    timeout=10.0,
+)
+add_ok = p_add.returncode == 0
+p_chk = subprocess.run([cli_bin, "allowlist", "check", "--path", cli_al], capture_output=True, text=True, timeout=10.0)
+chk_obj = json.loads(p_chk.stdout.strip()) if p_chk.stdout.strip() else {}
+chk_ok = p_chk.returncode == 0 and chk_obj.get("ok") is True
+
+doc_rc, doc_data, _ = run_cli(["doctor", "--socket", sock_path, "--allowlist", allowlist_path], timeout=10.0)
+doc_health = (((doc_data or {}).get("health") or {}).get("payload") or {}).get("value") if isinstance(doc_data, dict) else None
+doc_tids = doc_health.get("targetIds") if isinstance(doc_health, dict) else None
+doc_ok = doc_rc == 0 and isinstance(doc_data, dict) and doc_data.get("ok") is True and doc_data.get("socketPresent") is True and isinstance(doc_tids, list) and "test_window" in doc_tids
+
+ok_7 = (flock_second_rc is not None and flock_second_rc != 0 and flock_sock_intact and help_ok and init_ok and add_ok and chk_ok and doc_ok)
+checks["07_v030_flock_and_cli_onboarding"] = {
+    "passed": ok_7,
+    "flock_second_rc": flock_second_rc,
+    "flock_socket_intact": flock_sock_intact,
+    "help_ok": help_ok,
+    "allowlist_init_ok": init_ok,
+    "allowlist_add_ok": add_ok,
+    "allowlist_check_ok": chk_ok,
+    "doctor_ok": doc_ok,
+}
+if not ok_7:
+    failures.append(f"07_v030_flock_and_cli_onboarding failed: flock_rc={flock_second_rc} help={help_ok} init={init_ok} add={add_ok} chk={chk_ok} doc={doc_ok}")
+
+# 8. v0.3.0 workspace.list / workspace.stat + .env / .git / Library/Application Support/Janus denial
+import base64
+probe_bytes = b"janus-v030-acc-probe\n"
+probe_b64 = base64.b64encode(probe_bytes).decode("ascii")
+probe_sha = hashlib.sha256(probe_bytes).hexdigest()
+w_rc, w_data, _ = run_cli(["call", "workspace.write", "--target", "workspace_acc", "--root", ws_root, "--path", "probe.txt", "--content-base64", probe_b64, "--socket", sock_path])
+l_rc, l_data, _ = run_cli(["call", "workspace.list", "--target", "workspace_acc", "--root", ws_root, "--path", ".", "--socket", sock_path])
+l_entries = [e.get("name") for e in ((((l_data or {}).get("payload") or {}).get("value") or {}).get("entries") or []) if isinstance(e, dict)]
+st_rc, st_data, _ = run_cli(["call", "workspace.stat", "--target", "workspace_acc", "--root", ws_root, "--path", "probe.txt", "--socket", sock_path])
+st_val = ((st_data or {}).get("payload") or {}).get("value") or {}
+
+with open(os.path.join(ws_root, ".env"), "w", encoding="utf-8") as fh:
+    fh.write("DENY_FIXTURE=1\n")
+os.makedirs(os.path.join(ws_root, ".git"), exist_ok=True)
+with open(os.path.join(ws_root, ".git", "config"), "w", encoding="utf-8") as fh:
+    fh.write("[core]\n")
+os.makedirs(os.path.join(ws_root, "Library", "Application Support", "Janus"), exist_ok=True)
+with open(os.path.join(ws_root, "Library", "Application Support", "Janus", "allowlist.json"), "w", encoding="utf-8") as fh:
+    fh.write("{}\n")
+
+sens_ok = True
+for rel_p in [".env", ".git/config", "Library/Application Support/Janus/allowlist.json"]:
+    s_rc, s_data, _ = run_cli(["call", "workspace.read", "--target", "workspace_acc", "--root", ws_root, "--path", rel_p, "--socket", sock_path])
+    s_err = (s_data or {}).get("error") or {}
+    if not (s_rc == 10 and s_err.get("code") == "POLICY_DENIED" and s_err.get("detailCode") == "sensitive_path_forbidden"):
+        sens_ok = False
+
+ok_8 = (
+    w_rc == 0
+    and l_rc == 0
+    and "probe.txt" in l_entries
+    and st_rc == 0
+    and st_val.get("isRegularFile") is True
+    and st_val.get("sha256") == probe_sha
+    and sens_ok
+)
+checks["08_v030_workspace_and_denials"] = {
+    "passed": ok_8,
+    "list_ok": l_rc == 0 and "probe.txt" in l_entries,
+    "stat_ok": st_rc == 0 and st_val.get("sha256") == probe_sha,
+    "sensitive_denied_ok": sens_ok,
+}
+if not ok_8:
+    failures.append(f"08_v030_workspace_and_denials failed: w={w_rc} l={l_rc} st={st_rc} sens={sens_ok}")
+
+# 9. v0.3.0 windows.list, capture --out, and input.send bounds denial
+wl_rc, wl_data, _ = run_cli(["call", "windows.list", "--target", "test_window", "--socket", sock_path])
+wl_err = ((wl_data or {}).get("error") or {}).get("code") if isinstance(wl_data, dict) else None
+wl_ok = (wl_rc == 0 and ((wl_data or {}).get("payload") or {}).get("type") == "windows_list") or (wl_rc == 11 and wl_err == "PERMISSION_REQUIRED")
+
+cap_out = os.path.join(tmp_root, "capture.png")
+cap_rc, cap_data, _ = run_cli(["call", "capture", "--target", "test_window", "--out", cap_out, "--socket", sock_path])
+cap_err = ((cap_data or {}).get("error") or {}).get("code") if isinstance(cap_data, dict) else None
+if cap_rc == 0 and isinstance(cap_data, dict) and cap_data.get("ok") is True and os.path.isfile(cap_out):
+    with open(cap_out, "rb") as fh:
+        cap_ok = fh.read(8).startswith(b"\x89PNG\r\n\x1a\n")
+else:
+    cap_ok = (cap_rc in (11, 13) and cap_err in ("PERMISSION_REQUIRED", "TARGET_UNAVAILABLE") and not os.path.exists(cap_out))
+
+in_rc, in_data, _ = run_cli(["call", "input.send", "--target", "test_window", "--action", "click", "--x", "16000", "--y", "16000", "--socket", sock_path])
+in_err = (in_data or {}).get("error") or {}
+in_code = in_err.get("code")
+in_ok = (in_rc == 10 and in_code == "POLICY_DENIED") or (in_rc == 11 and in_code == "PERMISSION_REQUIRED") or (in_rc == 13 and in_code == "TARGET_UNAVAILABLE")
+
+ok_9 = wl_ok and cap_ok and in_ok
+checks["09_v030_windows_capture_input"] = {
+    "passed": ok_9,
+    "windows_list_ok": wl_ok,
+    "capture_out_ok": cap_ok,
+    "input_bounds_or_gate_ok": in_ok,
+    "input_error_code": in_code,
+    "input_detail_code": in_err.get("detailCode"),
+}
+if not ok_9:
+    failures.append(f"09_v030_windows_capture_input failed: wl={wl_ok} cap={cap_ok} in={in_ok}")
+
+# 10. v0.3.0 janus-launcher list & check
+with open("/usr/bin/true", "rb") as fh:
+    true_sha = hashlib.sha256(fh.read()).hexdigest()
+launcher_al = os.path.join(tmp_root, "launcher-allowlist.json")
+fd = os.open(launcher_al, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+try:
+    os.fchmod(fd, 0o600)
+    os.write(fd, json.dumps({
+        "version": 1,
+        "entries": [{"id": "true_ok", "executablePath": "/usr/bin/true", "expectedSHA256": true_sha}],
+    }).encode("utf-8"))
+finally:
+    os.close(fd)
+pl_list = subprocess.run([launcher_bin, "list", "--allowlist", launcher_al], capture_output=True, text=True, timeout=10.0)
+ol_list = json.loads(pl_list.stdout.strip()) if pl_list.stdout.strip() else {}
+pl_chk = subprocess.run([launcher_bin, "check", "--allowlist", launcher_al], capture_output=True, text=True, timeout=10.0)
+ol_chk = json.loads(pl_chk.stdout.strip()) if pl_chk.stdout.strip() else {}
+ok_10 = (pl_list.returncode == 0 and ol_list.get("ok") is True and pl_chk.returncode == 0 and ol_chk.get("ok") is True)
+checks["10_v030_launcher_check_list"] = {
+    "passed": ok_10,
+    "list_ok": pl_list.returncode == 0 and ol_list.get("ok") is True,
+    "check_ok": pl_chk.returncode == 0 and ol_chk.get("ok") is True,
+}
+if not ok_10:
+    failures.append("10_v030_launcher_check_list failed")
+
 # 6. Clean rollback: bootout + confirm launchctl print gone + HOST_UNAVAILABLE (exit 12)
 subprocess.run(["launchctl", "bootout", f"gui/{uid_val}/{host_label}"], capture_output=True, timeout=10.0)
 time.sleep(0.3)
@@ -628,7 +818,7 @@ receipt = {
     "bundle_id": "com.lixiaolai.janus.host",
     "session_state": session_state or "unknown",
     "result_code": "OK" if not failures else "FAIL",
-    "notes": "; ".join(failures) if failures else "all 6 gui launchd acceptance checks passed",
+    "notes": "; ".join(failures) if failures else "all 10 gui launchd acceptance checks passed",
     "checks": checks,
 }
 

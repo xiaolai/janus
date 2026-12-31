@@ -20,8 +20,8 @@ final class JanusPolicyTests: XCTestCase {
     }
 
     /// Real-Target Differential Replay: verifies SHA-256 of `vectors.json` against `vectors.json.sha256`
-    /// and replays all 1,504 frozen vectors against `JanusPolicy` with 0 divergence.
-    func testDifferentialReplayAll1504Vectors() throws {
+    /// and replays all 2,432 frozen vectors against `JanusPolicy` with 0 divergence.
+    func testDifferentialReplayAll2432Vectors() throws {
         let testFileURL = URL(fileURLWithPath: #filePath)
         let repoRoot = testFileURL
             .deletingLastPathComponent() // JanusPolicyTests
@@ -39,7 +39,7 @@ final class JanusPolicyTests: XCTestCase {
 
         let fixture = try JSONDecoder().decode(VectorFile.self, from: vectorsData)
         XCTAssertEqual(fixture.schema_version, 1)
-        XCTAssertEqual(fixture.cases.count, 1504)
+        XCTAssertEqual(fixture.cases.count, 2432)
 
         var divergences = 0
         var counts: [String: Int] = [:]
@@ -404,7 +404,15 @@ final class JanusPolicyTests: XCTestCase {
             "/tmp/user/.ssh",
             "/tmp/user/.gnupg/keys",
             "/tmp/user/.aws",
+            "/tmp/user/.env",
+            "/tmp/user/.ENV.local",
+            "/tmp/user/.git/hooks",
+            "/tmp/user/.kube",
+            "/tmp/user/.docker",
+            "/tmp/user/.netrc",
             "/tmp/user/Library/Keychains/login.keychain-db",
+            "/tmp/user/Library/Application Support/Janus",
+            "/tmp/user/library/logs/janus/audit.log",
             "/tmp/com.apple.TCC/TCC.db",
             "relative/path",
             "/tmp/nul\0byte",

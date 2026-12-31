@@ -1,9 +1,87 @@
+import AppKit
 import CoreGraphics
 import Darwin
 import Foundation
 import JanusHostCore
 import JanusPolicy
 import JanusProtocol
+
+public struct TargetWindowBounds: Sendable, Equatable {
+    public let x: Double
+    public let y: Double
+    public let width: Double
+    public let height: Double
+
+    public init(x: Double, y: Double, width: Double, height: Double) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+
+    public func contains(x px: Double, y py: Double) -> Bool {
+        px >= x && px <= (x + width) && py >= y && py <= (y + height)
+    }
+}
+
+public protocol TargetWindowGeometryChecking: Sendable {
+    /// Verifies `target` resolves unambiguously to a single running frontmost PID and returns its active on-screen window bounds.
+    func checkFrontmostWindowBounds(for target: AllowlistTarget) throws -> [TargetWindowBounds]
+}
+
+/// Live macOS frontmost-PID + on-screen window-bounds checker using `NSWorkspace` and `CGWindowListCopyWindowInfo`.
+public struct SystemTargetWindowGeometryChecker: TargetWindowGeometryChecking {
+    public init() {}
+
+    public func checkFrontmostWindowBounds(for target: AllowlistTarget) throws -> [TargetWindowBounds] {
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: target.bundleIdentifier)
+            .filter { !$0.isTerminated && $0.processIdentifier > 0 }
+        guard !apps.isEmpty else {
+            throw CapabilityError(code: .targetUnavailable, service: "PostEvent", detailCode: "target_not_running")
+        }
+        guard apps.count == 1 else {
+            throw CapabilityError(code: .policyDenied, service: "PostEvent", detailCode: "ambiguous_pid")
+        }
+        let targetPID = apps[0].processIdentifier
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID else {
+            throw CapabilityError(code: .policyDenied, service: "PostEvent", detailCode: "target_not_frontmost")
+        }
+
+        guard let rawList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        let titleAllowlist = target.windowTitleAllowlist.flatMap { $0.isEmpty ? nil : Set($0) }
+        var boundsList: [TargetWindowBounds] = []
+        for entry in rawList {
+            guard let ownerPID = entry[kCGWindowOwnerPID as String] as? NSNumber,
+                  ownerPID.int32Value == targetPID else {
+                continue
+            }
+            let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            guard layer == 0 else {
+                continue
+            }
+            if let titleAllowlist {
+                let title = (entry[kCGWindowName as String] as? String) ?? ""
+                guard titleAllowlist.contains(title) else {
+                    continue
+                }
+            }
+            guard let boundsDict = entry[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                  rect.width > 0, rect.height > 0 else {
+                continue
+            }
+            boundsList.append(TargetWindowBounds(
+                x: Double(rect.origin.x),
+                y: Double(rect.origin.y),
+                width: Double(rect.size.width),
+                height: Double(rect.size.height)
+            ))
+        }
+        return boundsList
+    }
+}
 
 public enum InputMouseButton: String, Sendable {
     case left
@@ -27,6 +105,7 @@ public protocol InputPermissionChecking: Sendable {
 
 public protocol InputEventPosting: Sendable {
     func postClick(x: Double, y: Double, button: InputMouseButton, deadline: DispatchTime) throws -> Int
+    func postScroll(x: Double, y: Double, deltaX: Int32, deltaY: Int32, deadline: DispatchTime) throws -> Int
     func postKey(keyCode: UInt16, modifiers: [InputModifier], deadline: DispatchTime) throws -> Int
     func postTextChunks(_ chunks: [[UniChar]], deadline: DispatchTime) throws -> Int
 }
@@ -91,6 +170,28 @@ public struct SystemInputEventPoster: InputEventPosting {
         try checkDeadline(deadline)
         up.post(tap: .cghidEventTap)
         return 2
+    }
+
+    public func postScroll(x: Double, y: Double, deltaX: Int32, deltaY: Int32, deadline: DispatchTime) throws -> Int {
+        try checkDeadline(deadline)
+        guard let source = CGEventSource(stateID: .hidSystemState) else {
+            throw CapabilityError(code: .internalError, service: "PostEvent", detailCode: "event_source_failed")
+        }
+        guard let scroll = CGEvent(
+            scrollWheelEvent2Source: source,
+            units: .pixel,
+            wheelCount: 2,
+            wheel1: deltaY,
+            wheel2: deltaX,
+            wheel3: 0
+        ) else {
+            throw CapabilityError(code: .internalError, service: "PostEvent", detailCode: "scroll_event_failed")
+        }
+        // Confine scroll delivery strictly to the validated point inside the target's active window.
+        scroll.location = CGPoint(x: x, y: y)
+        try checkDeadline(deadline)
+        scroll.post(tap: .cghidEventTap)
+        return 1
     }
 
     public func postKey(keyCode: UInt16, modifiers: [InputModifier], deadline: DispatchTime) throws -> Int {
@@ -166,9 +267,22 @@ public struct SystemInputEventPoster: InputEventPosting {
 /// Bounded synthetic input capability provider (`JAN-C05`) with strict dual-fence gating.
 public final class InputCapabilityProvider: CapabilityProvider {
     public static let maxCoordinate = 16_384.0
+    public static let maxScrollDelta = 1_000
     public static let maxKeyCode = 127
     public static let maxTextScalars = 256
     public static let maxOpDeadlineMs = 2_000
+
+    public static let namedKeyCodes: [String: UInt16] = [
+        "return": 36,
+        "escape": 53,
+        "tab": 48,
+        "space": 49,
+        "delete": 51,
+        "up": 126,
+        "down": 125,
+        "left": 123,
+        "right": 124,
+    ]
 
     public let descriptor = CapabilityDescriptor(
         name: JanusOperation.inputSend,
@@ -179,20 +293,31 @@ public final class InputCapabilityProvider: CapabilityProvider {
 
     private let environmentGate: any InputEnvironmentGating
     private let permissionChecker: any InputPermissionChecking
+    private let windowGeometryChecker: any TargetWindowGeometryChecking
     private let poster: any InputEventPosting
 
     public init(
         environmentGate: any InputEnvironmentGating = InputEnvironmentGate(flagEnabled: false),
         permissionChecker: any InputPermissionChecking = SystemInputPermissionChecker(),
+        windowGeometryChecker: any TargetWindowGeometryChecking = SystemTargetWindowGeometryChecker(),
         poster: any InputEventPosting = SystemInputEventPoster()
     ) {
         self.environmentGate = environmentGate
         self.permissionChecker = permissionChecker
+        self.windowGeometryChecker = windowGeometryChecker
         self.poster = poster
     }
 
     public func preflight() -> CapabilityPreflight {
-        permissionChecker.preflight()
+        // Gate on host environment fence FIRST so bare-metal hosts never leak PostEvent TCC state.
+        guard environmentGate.isAllowed() else {
+            return CapabilityPreflight(
+                state: .required,
+                service: "PostEvent",
+                detailCode: "synthetic_input_disabled"
+            )
+        }
+        return permissionChecker.preflight()
     }
 
     /// Splits a string into UTF-16 code-unit chunks of at most `maxCodeUnits` (clamped `>= 2`),
@@ -302,16 +427,92 @@ public final class InputCapabilityProvider: CapabilityProvider {
             } else {
                 button = .left
             }
+            // Bind click coordinates strictly inside the allowlisted target's active on-screen frontmost window.
+            let windowBounds = try windowGeometryChecker.checkFrontmostWindowBounds(for: target)
+            guard !windowBounds.isEmpty else {
+                throw CapabilityError(code: .targetUnavailable, service: "PostEvent", detailCode: "no_on_screen_window")
+            }
+            guard windowBounds.contains(where: { $0.contains(x: x, y: y) }) else {
+                throw CapabilityError(code: .policyDenied, service: "PostEvent", detailCode: "click_outside_target_window")
+            }
             eventsSent = try poster.postClick(x: x, y: y, button: button, deadline: opDeadline)
 
+        case "scroll":
+            let rawDX = request.params?["deltaX"]
+            let rawDY = request.params?["deltaY"]
+            guard rawDX != nil || rawDY != nil else {
+                throw CapabilityError(code: .invalidRequest, service: "PostEvent", detailCode: "invalid_scroll_delta")
+            }
+            let deltaX: Int
+            if let rawDX {
+                guard let parsed = Self.parseSignedInt(rawDX), abs(parsed) <= Self.maxScrollDelta else {
+                    throw CapabilityError(code: .invalidRequest, service: "PostEvent", detailCode: "invalid_scroll_delta")
+                }
+                deltaX = parsed
+            } else {
+                deltaX = 0
+            }
+            let deltaY: Int
+            if let rawDY {
+                guard let parsed = Self.parseSignedInt(rawDY), abs(parsed) <= Self.maxScrollDelta else {
+                    throw CapabilityError(code: .invalidRequest, service: "PostEvent", detailCode: "invalid_scroll_delta")
+                }
+                deltaY = parsed
+            } else {
+                deltaY = 0
+            }
+            let windowBounds = try windowGeometryChecker.checkFrontmostWindowBounds(for: target)
+            guard !windowBounds.isEmpty else {
+                throw CapabilityError(code: .targetUnavailable, service: "PostEvent", detailCode: "no_on_screen_window")
+            }
+            let scrollX: Double
+            let scrollY: Double
+            let rawScrollX = request.params?["x"]
+            let rawScrollY = request.params?["y"]
+            if rawScrollX != nil || rawScrollY != nil {
+                guard let sx = rawScrollX.flatMap(Double.init),
+                      let sy = rawScrollY.flatMap(Double.init),
+                      sx.isFinite, sy.isFinite,
+                      sx >= 0, sx <= Self.maxCoordinate,
+                      sy >= 0, sy <= Self.maxCoordinate else {
+                    throw CapabilityError(code: .invalidRequest, service: "PostEvent", detailCode: "invalid_coordinates")
+                }
+                guard windowBounds.contains(where: { $0.contains(x: sx, y: sy) }) else {
+                    throw CapabilityError(code: .policyDenied, service: "PostEvent", detailCode: "scroll_outside_target_window")
+                }
+                scrollX = sx
+                scrollY = sy
+            } else {
+                let first = windowBounds[0]
+                scrollX = first.x + first.width / 2.0
+                scrollY = first.y + first.height / 2.0
+            }
+            eventsSent = try poster.postScroll(x: scrollX, y: scrollY, deltaX: Int32(deltaX), deltaY: Int32(deltaY), deadline: opDeadline)
+
         case "key":
-            guard let rawCode = request.params?["keyCode"],
-                  let keyCodeInt = Self.parseStrictInt(rawCode),
-                  keyCodeInt >= 0, keyCodeInt <= Self.maxKeyCode else {
+            let rawCode = request.params?["keyCode"]
+            let rawKey = request.params?["key"]
+            guard (rawCode != nil) != (rawKey != nil) else {
+                throw CapabilityError(code: .invalidRequest, service: "PostEvent", detailCode: "invalid_key_code")
+            }
+            let keyCode: UInt16
+            if let rawCode {
+                guard let keyCodeInt = Self.parseStrictInt(rawCode),
+                      keyCodeInt >= 0, keyCodeInt <= Self.maxKeyCode else {
+                    throw CapabilityError(code: .invalidRequest, service: "PostEvent", detailCode: "invalid_key_code")
+                }
+                keyCode = UInt16(keyCodeInt)
+            } else if let rawKey, let mapped = Self.namedKeyCodes[rawKey.lowercased()] {
+                keyCode = mapped
+            } else {
                 throw CapabilityError(code: .invalidRequest, service: "PostEvent", detailCode: "invalid_key_code")
             }
             let modifiers = try Self.parseModifiers(request.params?["modifiers"])
-            eventsSent = try poster.postKey(keyCode: UInt16(keyCodeInt), modifiers: modifiers, deadline: opDeadline)
+            let keyWindowBounds = try windowGeometryChecker.checkFrontmostWindowBounds(for: target)
+            guard !keyWindowBounds.isEmpty else {
+                throw CapabilityError(code: .targetUnavailable, service: "PostEvent", detailCode: "no_on_screen_window")
+            }
+            eventsSent = try poster.postKey(keyCode: keyCode, modifiers: modifiers, deadline: opDeadline)
 
         case "text":
             guard let text = request.params?["text"],
@@ -320,6 +521,10 @@ public final class InputCapabilityProvider: CapabilityProvider {
                   !text.utf8.contains(0),
                   text.rangeOfCharacter(from: .controlCharacters) == nil else {
                 throw CapabilityError(code: .invalidRequest, service: "PostEvent", detailCode: "invalid_text")
+            }
+            let textWindowBounds = try windowGeometryChecker.checkFrontmostWindowBounds(for: target)
+            guard !textWindowBounds.isEmpty else {
+                throw CapabilityError(code: .targetUnavailable, service: "PostEvent", detailCode: "no_on_screen_window")
             }
             let chunks = Self.chunkUTF16SurrogateSafe(text, maxCodeUnits: 20)
             eventsSent = try poster.postTextChunks(chunks, deadline: opDeadline)
@@ -355,6 +560,18 @@ public final class InputCapabilityProvider: CapabilityProvider {
     private static func parseStrictInt(_ raw: String) -> Int? {
         guard !raw.isEmpty, raw.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) else {
             return nil
+        }
+        return Int(raw)
+    }
+
+    private static func parseSignedInt(_ raw: String) -> Int? {
+        guard !raw.isEmpty else { return nil }
+        let bytes = Array(raw.utf8)
+        let start = (bytes[0] == 0x2D) ? 1 : 0
+        guard start < bytes.count else { return nil }
+        for idx in start..<bytes.count {
+            let b = bytes[idx]
+            guard b >= 0x30 && b <= 0x39 else { return nil }
         }
         return Int(raw)
     }

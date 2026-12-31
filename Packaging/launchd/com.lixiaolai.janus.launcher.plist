@@ -6,7 +6,7 @@
 	<string>com.lixiaolai.janus.launcher</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/usr/local/bin/janus-launcher</string>
+		<string>/opt/homebrew/bin/janus-launcher</string>
 		<string>run</string>
 		<string>--launchd-mode</string>
 		<string>--allowlist</string>

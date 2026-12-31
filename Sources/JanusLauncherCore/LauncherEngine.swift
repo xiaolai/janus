@@ -106,6 +106,94 @@ public struct LauncherResult: Codable, Sendable, Equatable {
     }
 }
 
+public struct LauncherCheckEntryResult: Codable, Sendable, Equatable {
+    public let id: String
+    public let executablePath: String
+    public let ok: Bool
+    public let binarySHA256: String?
+    public let detailCode: String?
+
+    public init(
+        id: String,
+        executablePath: String,
+        ok: Bool,
+        binarySHA256: String? = nil,
+        detailCode: String? = nil
+    ) {
+        self.id = id
+        self.executablePath = executablePath
+        self.ok = ok
+        self.binarySHA256 = binarySHA256
+        self.detailCode = detailCode
+    }
+}
+
+public struct LauncherCheckResult: Codable, Sendable, Equatable {
+    public let ok: Bool
+    public let entries: [LauncherCheckEntryResult]
+    public let errorCode: String?
+    public let detailCode: String?
+    public let version: String
+
+    public init(
+        ok: Bool,
+        entries: [LauncherCheckEntryResult] = [],
+        errorCode: String? = nil,
+        detailCode: String? = nil,
+        version: String = JanusVersion.current
+    ) {
+        self.ok = ok
+        self.entries = entries
+        self.errorCode = errorCode
+        self.detailCode = detailCode
+        self.version = version
+    }
+}
+
+public struct LauncherListEntry: Codable, Sendable, Equatable {
+    public let id: String
+    public let executablePath: String
+    public let expectedSHA256: String
+    public let allowedArgPrefixes: [String]?
+    public let allowedEnvKeys: [String]?
+
+    public init(
+        id: String,
+        executablePath: String,
+        expectedSHA256: String,
+        allowedArgPrefixes: [String]?,
+        allowedEnvKeys: [String]?
+    ) {
+        self.id = id
+        self.executablePath = executablePath
+        self.expectedSHA256 = expectedSHA256
+        self.allowedArgPrefixes = allowedArgPrefixes
+        self.allowedEnvKeys = allowedEnvKeys
+    }
+}
+
+public struct LauncherListResult: Codable, Sendable, Equatable {
+    public let ok: Bool
+    public let entries: [LauncherListEntry]
+    public let errorCode: String?
+    public let detailCode: String?
+    public let version: String
+
+    public init(
+        ok: Bool,
+        entries: [LauncherListEntry] = [],
+        errorCode: String? = nil,
+        detailCode: String? = nil,
+        version: String = JanusVersion.current
+    ) {
+        self.ok = ok
+        self.entries = entries
+        self.errorCode = errorCode
+        self.detailCode = detailCode
+        self.version = version
+    }
+}
+
 public enum LauncherAllowlistLoadError: Error, Sendable, Equatable {
     case invalidPath
     case openFailed(errno: Int32)
@@ -312,6 +400,180 @@ public final class LauncherEngine: @unchecked Sendable {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
+    private struct VerifiedAncestor {
+        let path: String
+        let dev: dev_t
+        let ino: ino_t
+    }
+
+    /// Maps only macOS's built-in `/tmp -> /private/tmp` and `/var -> /private/var` prefixes
+    /// so ancestor directory checks examine real directories without rejecting system paths.
+    public static func canonicalizeSystemPrefix(for path: String) -> String {
+        let lowered = path.lowercased()
+        if lowered == "/tmp" {
+            return "/private/tmp"
+        }
+        if lowered.hasPrefix("/tmp/") {
+            return "/private/tmp" + path.dropFirst("/tmp".count)
+        }
+        if lowered == "/var" {
+            return "/private/var"
+        }
+        if lowered.hasPrefix("/var/") {
+            return "/private/var" + path.dropFirst("/var".count)
+        }
+        return path
+    }
+
+    private func verifyAncestorDirectories(for executablePath: String, currentUID: uid_t) -> [VerifiedAncestor]? {
+        let rawParent = (executablePath as NSString).deletingLastPathComponent
+        guard !rawParent.isEmpty, rawParent.hasPrefix("/") else { return nil }
+        let canonicalParent = Self.canonicalizeSystemPrefix(for: rawParent)
+        let components = canonicalParent.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+
+        var pathsToCheck: [String] = ["/"]
+        var current = ""
+        for comp in components {
+            current += "/\(comp)"
+            pathsToCheck.append(current)
+        }
+
+        var verified: [VerifiedAncestor] = []
+        verified.reserveCapacity(pathsToCheck.count)
+        for dirPath in pathsToCheck {
+            var st = stat()
+            guard lstat(dirPath, &st) == 0,
+                  (st.st_mode & S_IFMT) == S_IFDIR,
+                  (st.st_uid == 0 || st.st_uid == currentUID),
+                  (st.st_mode & 0o022) == 0 else {
+                return nil
+            }
+            verified.append(VerifiedAncestor(path: dirPath, dev: st.st_dev, ino: st.st_ino))
+        }
+        return verified
+    }
+
+    public func listAllowlist(at allowlistPath: String) -> LauncherListResult {
+        do {
+            let allowlist = try LauncherAllowlistLoader.load(from: allowlistPath)
+            let entries = allowlist.entries
+                .sorted { $0.id < $1.id }
+                .map {
+                    LauncherListEntry(
+                        id: $0.id,
+                        executablePath: $0.executablePath,
+                        expectedSHA256: $0.expectedSHA256,
+                        allowedArgPrefixes: $0.allowedArgPrefixes,
+                        allowedEnvKeys: $0.allowedEnvKeys
+                    )
+                }
+            return LauncherListResult(ok: true, entries: entries)
+        } catch {
+            return LauncherListResult(
+                ok: false,
+                errorCode: LauncherErrorCode.allowlistError.rawValue,
+                detailCode: allowlistErrorDetail(error)
+            )
+        }
+    }
+
+    public func checkAllowlist(at allowlistPath: String) -> LauncherCheckResult {
+        let allowlist: LauncherAllowlist
+        do {
+            allowlist = try LauncherAllowlistLoader.load(from: allowlistPath)
+        } catch {
+            return LauncherCheckResult(
+                ok: false,
+                errorCode: LauncherErrorCode.allowlistError.rawValue,
+                detailCode: allowlistErrorDetail(error)
+            )
+        }
+
+        let currentUID = getuid()
+        var results: [LauncherCheckEntryResult] = []
+        var allOK = true
+        for entry in allowlist.entries.sorted(by: { $0.id < $1.id }) {
+            guard verifyAncestorDirectories(for: entry.executablePath, currentUID: currentUID) != nil else {
+                allOK = false
+                results.append(LauncherCheckEntryResult(
+                    id: entry.id,
+                    executablePath: entry.executablePath,
+                    ok: false,
+                    detailCode: "unsafe_parent_directory"
+                ))
+                continue
+            }
+
+            let binFD = open(entry.executablePath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+            guard binFD >= 0 else {
+                allOK = false
+                results.append(LauncherCheckEntryResult(
+                    id: entry.id,
+                    executablePath: entry.executablePath,
+                    ok: false,
+                    detailCode: errno == ELOOP ? "symlink_forbidden" : "binary_unreadable"
+                ))
+                continue
+            }
+            var binStat = stat()
+            guard fstat(binFD, &binStat) == 0, (binStat.st_mode & S_IFMT) == S_IFREG else {
+                close(binFD)
+                allOK = false
+                results.append(LauncherCheckEntryResult(
+                    id: entry.id,
+                    executablePath: entry.executablePath,
+                    ok: false,
+                    detailCode: "binary_not_regular_file"
+                ))
+                continue
+            }
+            guard (binStat.st_uid == 0 || binStat.st_uid == currentUID),
+                  (binStat.st_mode & 0o022) == 0 else {
+                close(binFD)
+                allOK = false
+                results.append(LauncherCheckEntryResult(
+                    id: entry.id,
+                    executablePath: entry.executablePath,
+                    ok: false,
+                    detailCode: "unsafe_executable_permissions"
+                ))
+                continue
+            }
+            let sha: String
+            do {
+                sha = try Self.sha256Hex(ofFD: binFD)
+            } catch {
+                close(binFD)
+                allOK = false
+                results.append(LauncherCheckEntryResult(
+                    id: entry.id,
+                    executablePath: entry.executablePath,
+                    ok: false,
+                    detailCode: "binary_unreadable"
+                ))
+                continue
+            }
+            close(binFD)
+
+            let matches = AttributionTokenStore.constantTimeEqual(sha, entry.expectedSHA256)
+            if !matches { allOK = false }
+            results.append(LauncherCheckEntryResult(
+                id: entry.id,
+                executablePath: entry.executablePath,
+                ok: matches,
+                binarySHA256: sha,
+                detailCode: matches ? nil : "binary_sha_mismatch"
+            ))
+        }
+
+        return LauncherCheckResult(
+            ok: allOK,
+            entries: results,
+            errorCode: allOK ? nil : LauncherErrorCode.policyDenied.rawValue,
+            detailCode: allOK ? nil : "entry_check_failed"
+        )
+    }
+
     public func run(
         allowlistPath: String,
         entryID: String,
@@ -332,7 +594,17 @@ public final class LauncherEngine: @unchecked Sendable {
             )
         }
 
-        let boundedTimeoutMs = max(1, min(timeoutMs, 60_000))
+        // Allow timeoutMs == 0 (long-running mode) strictly when launchdMode is set.
+        if timeoutMs < 0 || timeoutMs > 60_000 || (timeoutMs == 0 && !launchdMode) {
+            return .failure(
+                entryId: entryID,
+                durationMs: elapsedMs(since: startNs),
+                code: .invalidRequest,
+                detailCode: "invalid_timeout_ms"
+            )
+        }
+        let longRunning = (timeoutMs == 0 && launchdMode)
+        let boundedTimeoutMs = timeoutMs
         let boundedGraceMs = max(10, min(graceMs, 5_000))
 
         let allowlist: LauncherAllowlist
@@ -379,15 +651,9 @@ public final class LauncherEngine: @unchecked Sendable {
             }
         }
 
-        // Verify parent directory ownership & non-writable mode (no symlinks, root or current UID, no group/world write).
-        let parentPath = (entry.executablePath as NSString).deletingLastPathComponent
+        // Verify ALL ancestor directories up to / (root or current UID, no symlinks, no group/world write).
         let currentUID = getuid()
-        var initialDirStat = stat()
-        guard !parentPath.isEmpty,
-              lstat(parentPath, &initialDirStat) == 0,
-              (initialDirStat.st_mode & S_IFMT) == S_IFDIR,
-              (initialDirStat.st_uid == 0 || initialDirStat.st_uid == currentUID),
-              (initialDirStat.st_mode & 0o022) == 0 else {
+        guard let verifiedAncestors = verifyAncestorDirectories(for: entry.executablePath, currentUID: currentUID) else {
             return .failure(
                 entryId: entry.id,
                 durationMs: elapsedMs(since: startNs),
@@ -489,21 +755,23 @@ public final class LauncherEngine: @unchecked Sendable {
         _ = posix_spawn_file_actions_addopen(&fileActions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0)
         _ = posix_spawn_file_actions_addopen(&fileActions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)
 
-        // Re-lstat parent directory and executable immediately before posix_spawn to defeat swap races.
-        var finalDirStat = stat()
-        guard lstat(parentPath, &finalDirStat) == 0,
-              (finalDirStat.st_mode & S_IFMT) == S_IFDIR,
-              finalDirStat.st_dev == initialDirStat.st_dev,
-              finalDirStat.st_ino == initialDirStat.st_ino,
-              (finalDirStat.st_uid == 0 || finalDirStat.st_uid == currentUID),
-              (finalDirStat.st_mode & 0o022) == 0 else {
-            return .failure(
-                entryId: entry.id,
-                durationMs: elapsedMs(since: startNs),
-                binarySHA256: actualSHA,
-                code: .policyDenied,
-                detailCode: "parent_directory_swapped"
-            )
+        // Re-lstat ALL ancestor directories and executable immediately before posix_spawn to defeat swap races.
+        for ancestor in verifiedAncestors {
+            var finalDirStat = stat()
+            guard lstat(ancestor.path, &finalDirStat) == 0,
+                  (finalDirStat.st_mode & S_IFMT) == S_IFDIR,
+                  finalDirStat.st_dev == ancestor.dev,
+                  finalDirStat.st_ino == ancestor.ino,
+                  (finalDirStat.st_uid == 0 || finalDirStat.st_uid == currentUID),
+                  (finalDirStat.st_mode & 0o022) == 0 else {
+                return .failure(
+                    entryId: entry.id,
+                    durationMs: elapsedMs(since: startNs),
+                    binarySHA256: actualSHA,
+                    code: .policyDenied,
+                    detailCode: "parent_directory_swapped"
+                )
+            }
         }
 
         var finalBinStat = stat()
@@ -533,8 +801,26 @@ public final class LauncherEngine: @unchecked Sendable {
             )
         }
         defer { posix_spawnattr_destroy(&spawnAttr) }
-        _ = posix_spawnattr_setflags(&spawnAttr, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP))
-        _ = posix_spawnattr_setpgroup(&spawnAttr, 0)
+        let setFlagsRC = posix_spawnattr_setflags(&spawnAttr, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP))
+        guard setFlagsRC == 0 else {
+            return .failure(
+                entryId: entry.id,
+                durationMs: elapsedMs(since: startNs),
+                binarySHA256: actualSHA,
+                code: .spawnFailed,
+                detailCode: "spawn_attr_setflags_errno_\(setFlagsRC)"
+            )
+        }
+        let setPGroupRC = posix_spawnattr_setpgroup(&spawnAttr, 0)
+        guard setPGroupRC == 0 else {
+            return .failure(
+                entryId: entry.id,
+                durationMs: elapsedMs(since: startNs),
+                binarySHA256: actualSHA,
+                code: .spawnFailed,
+                detailCode: "spawn_attr_setpgroup_errno_\(setPGroupRC)"
+            )
+        }
 
         var pid: pid_t = 0
         let spawnRC = cArgv.withUnsafeMutableBufferPointer { argvBuf in
@@ -555,23 +841,36 @@ public final class LauncherEngine: @unchecked Sendable {
         var status: Int32 = 0
         var exited = false
         var timedOut = false
-        let deadlineNs = startNs + UInt64(boundedTimeoutMs) * 1_000_000
 
-        while true {
-            let w = waitpid(pid, &status, WNOHANG)
-            if w == pid {
-                exited = true
-                break
+        if longRunning {
+            while true {
+                let w = waitpid(pid, &status, 0)
+                if w == pid {
+                    exited = true
+                    break
+                }
+                if w < 0 && errno != EINTR {
+                    break
+                }
             }
-            if w < 0 {
-                if errno == EINTR { continue }
-                break
+        } else {
+            let deadlineNs = startNs + UInt64(boundedTimeoutMs) * 1_000_000
+            while true {
+                let w = waitpid(pid, &status, WNOHANG)
+                if w == pid {
+                    exited = true
+                    break
+                }
+                if w < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if DispatchTime.now().uptimeNanoseconds >= deadlineNs {
+                    timedOut = true
+                    break
+                }
+                usleep(5_000)
             }
-            if DispatchTime.now().uptimeNanoseconds >= deadlineNs {
-                timedOut = true
-                break
-            }
-            usleep(5_000)
         }
 
         if timedOut && !exited {

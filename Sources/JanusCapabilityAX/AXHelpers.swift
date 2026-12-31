@@ -171,22 +171,65 @@ public enum AXHelpers {
         return "unknown"
     }
 
-    public static func inspectActiveSheet(in window: AXUIElement) -> (hasSheet: Bool, title: String?, ownerPID: pid_t?) {
+    public static func inspectActiveSheet(
+        in window: AXUIElement,
+        deadline: DispatchTime? = nil
+    ) throws -> (hasSheet: Bool, title: String?, ownerPID: pid_t?) {
+        var remaining = 64
+        return try inspectActiveSheet(in: window, remainingNodes: &remaining, deadline: deadline)
+    }
+
+    public static func inspectActiveSheet(
+        in window: AXUIElement,
+        remainingNodes: inout Int,
+        deadline: DispatchTime? = nil
+    ) throws -> (hasSheet: Bool, title: String?, ownerPID: pid_t?) {
+        func checkBudget() throws {
+            if let deadline, DispatchTime.now() >= deadline {
+                throw CapabilityError(
+                    code: .deadlineExceeded,
+                    service: "Accessibility",
+                    detailCode: "ax_sheet_deadline",
+                    isHangFailure: true
+                )
+            }
+        }
+        try checkBudget()
         setMessagingTimeout(window)
-        let role = copyStringAttribute(window, attribute: kAXRoleAttribute as CFString).value
-        let sheetCandidate: AXUIElement? = {
-            if role == "AXSheet" { return window }
+        let roleRes = copyStringAttribute(window, attribute: kAXRoleAttribute as CFString)
+        if roleRes.error == .cannotComplete {
+            throw mapAXError(.cannotComplete, context: "sheet_role")
+        }
+        let sheetCandidate: AXUIElement? = try {
+            if roleRes.value == "AXSheet" { return window }
+            try checkBudget()
             var sheetsRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(window, "AXSheets" as CFString, &sheetsRef) == .success,
-               let sheets = sheetsRef as? [AXUIElement], let first = sheets.first {
+            let sheetsErr = AXUIElementCopyAttributeValue(window, "AXSheets" as CFString, &sheetsRef)
+            if sheetsErr == .cannotComplete {
+                throw mapAXError(.cannotComplete, context: "sheets")
+            }
+            if sheetsErr == .success, let sheets = sheetsRef as? [AXUIElement], let first = sheets.first {
                 return first
             }
+            try checkBudget()
             var childrenRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(window, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-               let children = childrenRef as? [AXUIElement] {
-                return children.first { child in
+            let chErr = AXUIElementCopyAttributeValue(window, kAXChildrenAttribute as CFString, &childrenRef)
+            if chErr == .cannotComplete {
+                throw mapAXError(.cannotComplete, context: "sheet_children")
+            }
+            if chErr == .success, let children = childrenRef as? [AXUIElement] {
+                for child in children {
+                    if remainingNodes <= 0 { break }
+                    try checkBudget()
+                    remainingNodes -= 1
                     setMessagingTimeout(child)
-                    return copyStringAttribute(child, attribute: kAXRoleAttribute as CFString).value == "AXSheet"
+                    let childRole = copyStringAttribute(child, attribute: kAXRoleAttribute as CFString)
+                    if childRole.error == .cannotComplete {
+                        throw mapAXError(.cannotComplete, context: "sheet_child_role")
+                    }
+                    if childRole.value == "AXSheet" {
+                        return child
+                    }
                 }
             }
             return nil
@@ -194,13 +237,100 @@ public enum AXHelpers {
         guard let sheet = sheetCandidate else {
             return (false, nil, nil)
         }
+        try checkBudget()
         setMessagingTimeout(sheet)
         var owner: pid_t = 0
-        guard AXUIElementGetPid(sheet, &owner) == .success else {
+        let pidErr = AXUIElementGetPid(sheet, &owner)
+        if pidErr == .cannotComplete {
+            throw mapAXError(.cannotComplete, context: "sheet_pid")
+        }
+        guard pidErr == .success else {
             return (false, nil, nil)
         }
-        let title = copyStringAttribute(sheet, attribute: kAXTitleAttribute as CFString).value
-        return (true, title, owner)
+        try checkBudget()
+        let titleRes = copyStringAttribute(sheet, attribute: kAXTitleAttribute as CFString)
+        if titleRes.error == .cannotComplete {
+            throw mapAXError(.cannotComplete, context: "sheet_title")
+        }
+        return (true, titleRes.value, owner)
+    }
+
+    internal struct SheetProbeOps {
+        let role: () -> (value: String?, error: AXError)
+        let sheetsCount: () -> (hasFirst: Bool, error: AXError)
+        let childRoles: () -> (roles: [(String?, AXError)], error: AXError)
+        let sheetPID: () -> (pid: pid_t?, error: AXError)
+        let sheetTitle: () -> (value: String?, error: AXError)
+    }
+
+    internal static func inspectActiveSheetCore(
+        ops: SheetProbeOps,
+        remainingNodes: inout Int,
+        deadline: DispatchTime?,
+        now: () -> DispatchTime = { DispatchTime.now() }
+    ) throws -> (hasSheet: Bool, title: String?, ownerPID: pid_t?) {
+        func checkBudget() throws {
+            if let deadline, now() >= deadline {
+                throw CapabilityError(
+                    code: .deadlineExceeded,
+                    service: "Accessibility",
+                    detailCode: "ax_sheet_deadline",
+                    isHangFailure: true
+                )
+            }
+        }
+        try checkBudget()
+        let roleRes = ops.role()
+        if roleRes.error == .cannotComplete {
+            throw mapAXError(.cannotComplete, context: "sheet_role")
+        }
+        var foundSheet = roleRes.value == "AXSheet"
+        if !foundSheet {
+            try checkBudget()
+            let sheetsRes = ops.sheetsCount()
+            if sheetsRes.error == .cannotComplete {
+                throw mapAXError(.cannotComplete, context: "sheets")
+            }
+            if sheetsRes.hasFirst {
+                foundSheet = true
+            }
+        }
+        if !foundSheet {
+            try checkBudget()
+            let chRes = ops.childRoles()
+            if chRes.error == .cannotComplete {
+                throw mapAXError(.cannotComplete, context: "sheet_children")
+            }
+            for childRole in chRes.roles {
+                if remainingNodes <= 0 { break }
+                try checkBudget()
+                remainingNodes -= 1
+                if childRole.1 == .cannotComplete {
+                    throw mapAXError(.cannotComplete, context: "sheet_child_role")
+                }
+                if childRole.0 == "AXSheet" {
+                    foundSheet = true
+                    break
+                }
+            }
+        }
+        guard foundSheet else {
+            return (false, nil, nil)
+        }
+        try checkBudget()
+        let pidRes = ops.sheetPID()
+        if pidRes.error == .cannotComplete {
+            throw mapAXError(.cannotComplete, context: "sheet_pid")
+        }
+        guard pidRes.error == .success, let owner = pidRes.pid else {
+            return (false, nil, nil)
+        }
+        try checkBudget()
+        let titleRes = ops.sheetTitle()
+        if titleRes.error == .cannotComplete {
+            throw mapAXError(.cannotComplete, context: "sheet_title")
+        }
+        return (true, titleRes.value, owner)
     }
 
     public static func dumpAXNode(
@@ -208,7 +338,8 @@ public enum AXHelpers {
         depth: Int,
         maxDepth: Int,
         remainingNodes: inout Int,
-        deadline: DispatchTime
+        deadline: DispatchTime,
+        refPath: String = "0"
     ) throws -> AXTreeNode {
         if DispatchTime.now() >= deadline {
             throw CapabilityError(
@@ -216,6 +347,13 @@ public enum AXHelpers {
                 service: "Accessibility",
                 detailCode: "ax_tree_deadline",
                 isHangFailure: true
+            )
+        }
+        guard remainingNodes > 0 else {
+            throw CapabilityError(
+                code: .targetDegraded,
+                service: "Accessibility",
+                detailCode: "ax_tree_node_budget_exhausted"
             )
         }
         remainingNodes -= 1
@@ -259,7 +397,9 @@ public enum AXHelpers {
             ? ((focusedRef as? Bool) ?? false)
             : false
         let toggleState = extractToggleState(element, role: role, subrole: subrole)
-        let sheetInfo = (role == "AXWindow") ? inspectActiveSheet(in: element) : (hasSheet: false, title: nil, ownerPID: nil)
+        let sheetInfo = (role == "AXWindow")
+            ? try inspectActiveSheet(in: element, remainingNodes: &remainingNodes, deadline: deadline)
+            : (hasSheet: false, title: nil, ownerPID: nil)
 
         var children: [AXTreeNode] = []
         if depth < maxDepth && remainingNodes > 0 {
@@ -269,21 +409,23 @@ public enum AXHelpers {
                 throw mapAXError(.cannotComplete, context: "children")
             }
             if chErr == .success, let list = chRef as? [AXUIElement] {
-                for child in list {
-                    if remainingNodes <= 0 { break }
+                for (idx, child) in list.enumerated() {
+                    if remainingNodes <= 0 || DispatchTime.now() >= deadline { break }
                     if CFEqual(child, element) { continue }
                     children.append(try dumpAXNode(
                         child,
                         depth: depth + 1,
                         maxDepth: maxDepth,
                         remainingNodes: &remainingNodes,
-                        deadline: deadline
+                        deadline: deadline,
+                        refPath: "\(refPath)/\(idx)"
                     ))
                 }
             }
         }
 
         return AXTreeNode(
+            ref: refPath,
             identifier: identifier,
             title: !title.isEmpty ? title : desc,
             role: role,

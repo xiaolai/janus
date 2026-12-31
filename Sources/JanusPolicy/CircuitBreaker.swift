@@ -148,8 +148,12 @@ public final class CircuitBreaker: @unchecked Sendable {
     }
 }
 
-/// Manages one `CircuitBreaker` per allowlisted target ID.
+/// Manages one `CircuitBreaker` per `(targetID, operation)` key.
 public final class CircuitBreakerRegistry: @unchecked Sendable {
+    public static func key(targetID: String, operation: String) -> String {
+        "\(targetID)::\(operation)"
+    }
+
     private let lock = NSLock()
     private var breakers: [String: CircuitBreaker] = [:]
     private let threshold: UInt64
@@ -166,9 +170,13 @@ public final class CircuitBreakerRegistry: @unchecked Sendable {
         self.clock = clock
     }
 
-    public func breaker(for targetID: String) -> CircuitBreaker {
+    public func breaker(for targetID: String, operation: String) -> CircuitBreaker {
+        breaker(for: Self.key(targetID: targetID, operation: operation))
+    }
+
+    public func breaker(for key: String) -> CircuitBreaker {
         lock.withLock {
-            if let existing = breakers[targetID] {
+            if let existing = breakers[key] {
                 return existing
             }
             let created = CircuitBreaker(
@@ -176,7 +184,7 @@ public final class CircuitBreakerRegistry: @unchecked Sendable {
                 backoffSchedule: backoffSchedule,
                 clock: clock
             )
-            breakers[targetID] = created
+            breakers[key] = created
             return created
         }
     }

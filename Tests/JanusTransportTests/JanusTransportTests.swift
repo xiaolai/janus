@@ -272,6 +272,67 @@ final class JanusTransportTests: XCTestCase {
         XCTAssertEqual(UnixSocketServer.acceptRetryAction(for: ENOTSOCK), .stop)
     }
 
+    func testSingletonFlockPreventsSecondInstanceWithoutDisruptingFirst() throws {
+        let dir = try makeShortSocketDir(permissions: 0o700)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let socketPath = dir.appendingPathComponent("lock.sock").path
+        let auth = MockPeerAuthenticator(result: .success(PeerIdentity(
+            uid: getuid(),
+            pid: getpid(),
+            pidVersion: 1,
+            bundleIdentifier: "com.example.cli",
+            teamIdentifier: nil,
+            requirementMatched: true
+        )))
+
+        let server1 = UnixSocketServer(
+            socketPath: socketPath,
+            authenticator: auth,
+            controlHandler: { req, _, reply in
+                reply(ServerReply(response: .success(
+                    requestId: req.requestId,
+                    operation: req.operation,
+                    policyVersion: "v3",
+                    durationMs: 1,
+                    payload: .health(HealthReport(
+                        status: "ok",
+                        hostVersion: "0.2.1",
+                        policyVersion: "v3",
+                        uptimeMs: 1,
+                        openBreakers: [],
+                        targetIds: []
+                    ))
+                )))
+            },
+            workerHandler: { _, _, _ in }
+        )
+        try server1.start()
+
+        let server2 = UnixSocketServer(
+            socketPath: socketPath,
+            authenticator: auth,
+            controlHandler: { _, _, _ in },
+            workerHandler: { _, _, _ in }
+        )
+        XCTAssertThrowsError(try server2.start()) { err in
+            XCTAssertEqual(err as? UnixSocketServerError, .hostAlreadyRunning)
+        }
+
+        // First server's socket must remain live and intact.
+        let resp = try UnixSocketClient.send(
+            request: JanusRequest(requestId: "still-alive", operation: JanusOperation.health),
+            socketPath: socketPath
+        )
+        XCTAssertTrue(resp.response.ok)
+
+        // After server1 stops, socket is removed and lockfile stays in place (avoiding unlink/flock races),
+        // yet server2 can acquire the lock and start cleanly.
+        server1.stop()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: socketPath))
+        try server2.start()
+        server2.stop()
+    }
+
     private func makeShortSocketDir(permissions: mode_t) throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("jt-\(UUID().uuidString.prefix(6))")

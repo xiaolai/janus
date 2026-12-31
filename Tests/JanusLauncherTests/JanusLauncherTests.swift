@@ -190,6 +190,68 @@ final class JanusLauncherTests: XCTestCase {
         let okRes = engine.run(allowlistPath: allowlistFile.path, entryID: "copy-bin")
         XCTAssertTrue(okRes.ok)
         XCTAssertEqual(okRes.exitCode, 0)
+
+        // 4. Grandparent (ancestor) group-writable directory refused fail-closed!
+        let parentWrapper = dir.appendingPathComponent("wrap")
+        let nestedBinDir = parentWrapper.appendingPathComponent("bin")
+        try FileManager.default.createDirectory(at: nestedBinDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        chmod(parentWrapper.path, 0o700)
+        chmod(nestedBinDir.path, 0o700)
+        let nestedBin = nestedBinDir.appendingPathComponent("true-copy")
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: nestedBin)
+        XCTAssertEqual(chmod(nestedBin.path, 0o755), 0)
+        let nestedCfg = LauncherAllowlist(entries: [
+            LauncherAllowlistEntry(id: "nested-bin", executablePath: nestedBin.path, expectedSHA256: copySHA),
+        ])
+        let nestedAllow = dir.appendingPathComponent("nested.json")
+        try JSONEncoder().encode(nestedCfg).write(to: nestedAllow)
+        XCTAssertEqual(chmod(nestedAllow.path, 0o600), 0)
+
+        // Safe nested ancestors succeed, writable grandparent fails closed.
+        XCTAssertTrue(engine.checkAllowlist(at: nestedAllow.path).ok)
+        XCTAssertEqual(chmod(parentWrapper.path, 0o775), 0)
+        let badAncestor = engine.run(allowlistPath: nestedAllow.path, entryID: "nested-bin")
+        XCTAssertFalse(badAncestor.ok)
+        XCTAssertEqual(badAncestor.detailCode, "unsafe_parent_directory")
+        XCTAssertFalse(engine.checkAllowlist(at: nestedAllow.path).ok)
+        XCTAssertEqual(chmod(parentWrapper.path, 0o700), 0)
+    }
+
+    func testCheckListAndLongRunningTimeoutZeroGating() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let trueSHA = try LauncherEngine.sha256HexOfFile(at: "/usr/bin/true")
+        let cfg = LauncherAllowlist(entries: [
+            LauncherAllowlistEntry(id: "true-ok", executablePath: "/usr/bin/true", expectedSHA256: trueSHA),
+            LauncherAllowlistEntry(id: "true-bad", executablePath: "/usr/bin/true", expectedSHA256: String(repeating: "0", count: 64)),
+        ])
+        let allowlistFile = dir.appendingPathComponent("check.json")
+        try JSONEncoder().encode(cfg).write(to: allowlistFile)
+        XCTAssertEqual(chmod(allowlistFile.path, 0o600), 0)
+
+        let engine = LauncherEngine(ppidProvider: { 1 })
+
+        let listRes = engine.listAllowlist(at: allowlistFile.path)
+        XCTAssertTrue(listRes.ok)
+        XCTAssertEqual(listRes.entries.map(\.id), ["true-bad", "true-ok"])
+
+        let checkRes = engine.checkAllowlist(at: allowlistFile.path)
+        XCTAssertFalse(checkRes.ok)
+        XCTAssertEqual(checkRes.errorCode, LauncherErrorCode.policyDenied.rawValue)
+        XCTAssertEqual(checkRes.entries.first { $0.id == "true-ok" }?.ok, true)
+        XCTAssertEqual(checkRes.entries.first { $0.id == "true-bad" }?.detailCode, "binary_sha_mismatch")
+
+        // timeoutMs == 0 rejected without launchdMode, accepted WITH launchdMode.
+        let nonLaunchd = engine.run(allowlistPath: allowlistFile.path, entryID: "true-ok", timeoutMs: 0, launchdMode: false)
+        XCTAssertFalse(nonLaunchd.ok)
+        XCTAssertEqual(nonLaunchd.errorCode, LauncherErrorCode.invalidRequest.rawValue)
+        XCTAssertEqual(nonLaunchd.detailCode, "invalid_timeout_ms")
+
+        let launchdLong = engine.run(allowlistPath: allowlistFile.path, entryID: "true-ok", timeoutMs: 0, launchdMode: true)
+        XCTAssertTrue(launchdLong.ok)
+        XCTAssertEqual(launchdLong.exitCode, 0)
+        XCTAssertFalse(launchdLong.timedOut)
     }
 
     private func makeTempDir() throws -> URL {

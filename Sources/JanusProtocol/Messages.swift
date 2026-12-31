@@ -11,6 +11,9 @@ public enum JanusOperation {
     public static let workspaceRead = "workspace.read"
     public static let workspaceWrite = "workspace.write"
     public static let inputSend = "input.send"
+    public static let windowsList = "windows.list"
+    public static let workspaceList = "workspace.list"
+    public static let workspaceStat = "workspace.stat"
 
     public static let allKnown: Set<String> = [
         health,
@@ -22,6 +25,9 @@ public enum JanusOperation {
         workspaceRead,
         workspaceWrite,
         inputSend,
+        windowsList,
+        workspaceList,
+        workspaceStat,
     ]
 
     public static let controlOperations: Set<String> = [
@@ -29,18 +35,28 @@ public enum JanusOperation {
         capabilitiesList,
     ]
 
+    public static let headlessOperations: Set<String> = [
+        workspaceRead,
+        workspaceWrite,
+        workspaceList,
+        workspaceStat,
+    ]
+
     public static func opKind(for operation: String) -> UInt64 {
         switch operation {
         case health: return 0
         case capabilitiesList: return 1
         case testWindowTitle: return 2
-        case appleEventsQuery: return 2
-        case workspaceRead: return 2
-        case workspaceWrite: return 2
-        case inputSend: return 2
         case axTree: return 3
         case capture: return 4
-        default: return 5
+        case appleEventsQuery: return 5
+        case workspaceRead: return 6
+        case workspaceWrite: return 7
+        case inputSend: return 8
+        case windowsList: return 9
+        case workspaceList: return 10
+        case workspaceStat: return 11
+        default: return 12
         }
     }
 }
@@ -202,6 +218,7 @@ public struct HealthReport: Codable, Sendable, Equatable {
     public let uptimeMs: Int64
     public let openBreakers: [String]
     public let readiness: ReadinessReport?
+    public let targetIds: [String]
 
     public init(
         status: String,
@@ -209,7 +226,8 @@ public struct HealthReport: Codable, Sendable, Equatable {
         policyVersion: String,
         uptimeMs: Int64,
         openBreakers: [String],
-        readiness: ReadinessReport? = nil
+        readiness: ReadinessReport? = nil,
+        targetIds: [String] = []
     ) {
         self.status = status
         self.hostVersion = hostVersion
@@ -217,6 +235,28 @@ public struct HealthReport: Codable, Sendable, Equatable {
         self.uptimeMs = uptimeMs
         self.openBreakers = openBreakers
         self.readiness = readiness
+        self.targetIds = targetIds
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case status
+        case hostVersion
+        case policyVersion
+        case uptimeMs
+        case openBreakers
+        case readiness
+        case targetIds
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.status = try container.decode(String.self, forKey: .status)
+        self.hostVersion = try container.decode(String.self, forKey: .hostVersion)
+        self.policyVersion = try container.decode(String.self, forKey: .policyVersion)
+        self.uptimeMs = try container.decode(Int64.self, forKey: .uptimeMs)
+        self.openBreakers = try container.decode([String].self, forKey: .openBreakers)
+        self.readiness = try container.decodeIfPresent(ReadinessReport.self, forKey: .readiness)
+        self.targetIds = try container.decodeIfPresent([String].self, forKey: .targetIds) ?? []
     }
 }
 
@@ -235,6 +275,7 @@ public struct AXBounds: Codable, Sendable, Equatable {
 }
 
 public struct AXTreeNode: Codable, Sendable, Equatable {
+    public let ref: String?
     public let identifier: String
     public let title: String
     public let role: String
@@ -247,6 +288,7 @@ public struct AXTreeNode: Codable, Sendable, Equatable {
     public let children: [AXTreeNode]
 
     public init(
+        ref: String? = nil,
         identifier: String,
         title: String,
         role: String,
@@ -258,6 +300,7 @@ public struct AXTreeNode: Codable, Sendable, Equatable {
         hasActiveSheet: Bool = false,
         children: [AXTreeNode] = []
     ) {
+        self.ref = ref
         self.identifier = identifier
         self.title = title
         self.role = role
@@ -397,6 +440,107 @@ public struct InputSendResult: Codable, Sendable, Equatable {
     }
 }
 
+public struct WindowListEntry: Codable, Sendable, Equatable {
+    public let windowId: UInt32
+    public let title: String
+    public let bounds: AXBounds
+    public let isOnScreen: Bool
+
+    public init(
+        windowId: UInt32,
+        title: String,
+        bounds: AXBounds,
+        isOnScreen: Bool
+    ) {
+        self.windowId = windowId
+        self.title = title
+        self.bounds = bounds
+        self.isOnScreen = isOnScreen
+    }
+}
+
+public struct WindowsListResult: Codable, Sendable, Equatable {
+    public let targetId: String
+    public let pid: Int32
+    public let launchGeneration: String
+    public let windows: [WindowListEntry]
+
+    public init(
+        targetId: String,
+        pid: Int32,
+        launchGeneration: String,
+        windows: [WindowListEntry]
+    ) {
+        self.targetId = targetId
+        self.pid = pid
+        self.launchGeneration = launchGeneration
+        self.windows = windows
+    }
+}
+
+public struct WorkspaceListEntry: Codable, Sendable, Equatable {
+    public let name: String
+    public let isDirectory: Bool
+    public let isSymlink: Bool
+    public let size: Int64
+
+    public init(
+        name: String,
+        isDirectory: Bool,
+        isSymlink: Bool,
+        size: Int64
+    ) {
+        self.name = name
+        self.isDirectory = isDirectory
+        self.isSymlink = isSymlink
+        self.size = size
+    }
+}
+
+public struct WorkspaceListResult: Codable, Sendable, Equatable {
+    public let targetId: String
+    public let relativePath: String
+    public let entries: [WorkspaceListEntry]
+    public let truncated: Bool
+
+    public init(
+        targetId: String,
+        relativePath: String,
+        entries: [WorkspaceListEntry],
+        truncated: Bool
+    ) {
+        self.targetId = targetId
+        self.relativePath = relativePath
+        self.entries = entries
+        self.truncated = truncated
+    }
+}
+
+public struct WorkspaceStatResult: Codable, Sendable, Equatable {
+    public let targetId: String
+    public let relativePath: String
+    public let size: Int64
+    public let sha256: String?
+    public let isRegularFile: Bool
+    public let mtime: Double
+
+    public init(
+        targetId: String,
+        relativePath: String,
+        size: Int64,
+        sha256: String?,
+        isRegularFile: Bool,
+        mtime: Double
+    ) {
+        self.targetId = targetId
+        self.relativePath = relativePath
+        self.size = size
+        self.sha256 = sha256
+        self.isRegularFile = isRegularFile
+        self.mtime = mtime
+    }
+}
+
 public enum JanusPayload: Codable, Sendable, Equatable {
     case health(HealthReport)
     case capabilities([CapabilityDescriptor])
@@ -408,6 +552,9 @@ public enum JanusPayload: Codable, Sendable, Equatable {
     case workspaceRead(WorkspaceReadResult)
     case workspaceWrite(WorkspaceWriteResult)
     case inputSend(InputSendResult)
+    case windowsList(WindowsListResult)
+    case workspaceList(WorkspaceListResult)
+    case workspaceStat(WorkspaceStatResult)
 
     private enum CodingKeys: String, CodingKey {
         case type
@@ -425,6 +572,9 @@ public enum JanusPayload: Codable, Sendable, Equatable {
         case workspaceRead = "workspace_read"
         case workspaceWrite = "workspace_write"
         case inputSend = "input_send"
+        case windowsList = "windows_list"
+        case workspaceList = "workspace_list"
+        case workspaceStat = "workspace_stat"
     }
 
     public init(from decoder: Decoder) throws {
@@ -451,6 +601,12 @@ public enum JanusPayload: Codable, Sendable, Equatable {
             self = .workspaceWrite(try container.decode(WorkspaceWriteResult.self, forKey: .value))
         case .inputSend:
             self = .inputSend(try container.decode(InputSendResult.self, forKey: .value))
+        case .windowsList:
+            self = .windowsList(try container.decode(WindowsListResult.self, forKey: .value))
+        case .workspaceList:
+            self = .workspaceList(try container.decode(WorkspaceListResult.self, forKey: .value))
+        case .workspaceStat:
+            self = .workspaceStat(try container.decode(WorkspaceStatResult.self, forKey: .value))
         }
     }
 
@@ -486,6 +642,15 @@ public enum JanusPayload: Codable, Sendable, Equatable {
             try container.encode(result, forKey: .value)
         case .inputSend(let result):
             try container.encode(Kind.inputSend, forKey: .type)
+            try container.encode(result, forKey: .value)
+        case .windowsList(let result):
+            try container.encode(Kind.windowsList, forKey: .type)
+            try container.encode(result, forKey: .value)
+        case .workspaceList(let result):
+            try container.encode(Kind.workspaceList, forKey: .type)
+            try container.encode(result, forKey: .value)
+        case .workspaceStat(let result):
+            try container.encode(Kind.workspaceStat, forKey: .type)
             try container.encode(result, forKey: .value)
         }
     }

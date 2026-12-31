@@ -46,6 +46,7 @@ DIST_DIR="${REPO_ROOT}/dist"
 VERSION_FILE="${REPO_ROOT}/VERSION"
 ENTITLEMENTS="${REPO_ROOT}/Packaging/JanusHost.entitlements"
 HOST_PLIST="${REPO_ROOT}/Packaging/Info.plist"
+HOST_ICON="${REPO_ROOT}/Packaging/Resources/JanusHost.icns"
 HOST_LAUNCHAGENT_PLIST="${REPO_ROOT}/Packaging/launchd/com.lixiaolai.janus.host.plist"
 
 if [[ ! -f "${VERSION_FILE}" ]]; then
@@ -58,7 +59,7 @@ if [[ -z "${JANUS_VERSION}" ]]; then
   exit 1
 fi
 
-for required in "${HOST_PLIST}" "${ENTITLEMENTS}" "${HOST_LAUNCHAGENT_PLIST}"; do
+for required in "${HOST_PLIST}" "${HOST_ICON}" "${ENTITLEMENTS}" "${HOST_LAUNCHAGENT_PLIST}"; do
   if [[ ! -f "${required}" ]]; then
     echo "error: missing ${required}" >&2
     exit 1
@@ -127,6 +128,7 @@ FRAMEWORKS_DIR="${HOST_APP}/Contents/Frameworks"
 NOTICES_DIR="${HOST_APP}/Contents/Resources/ThirdPartyNotices"
 mkdir -p \
   "${HOST_APP}/Contents/MacOS" \
+  "${HOST_APP}/Contents/Resources" \
   "${HOST_APP}/Contents/Library/LaunchAgents" \
   "${HELPERS_DIR}" \
   "${FRAMEWORKS_DIR}" \
@@ -134,6 +136,8 @@ mkdir -p \
 
 cp -f "${BIN_DIR}/JanusHostApp" "${HOST_APP}/Contents/MacOS/JanusHostApp"
 chmod 755 "${HOST_APP}/Contents/MacOS/JanusHostApp"
+cp -f "${HOST_ICON}" "${HOST_APP}/Contents/Resources/JanusHost.icns"
+chmod 644 "${HOST_APP}/Contents/Resources/JanusHost.icns"
 cp -f "${HOST_PLIST}" "${HOST_APP}/Contents/Info.plist"
 python3 - "${HOST_APP}/Contents/Info.plist" "${JANUS_VERSION}" <<'PY'
 import pathlib
@@ -265,7 +269,7 @@ for bin in \
 done
 
 echo "Checking privilege-boundary linkages via otool -L"
-FORBIDDEN_RE='/(Sparkle|AppKit|ApplicationServices|ScreenCaptureKit)\.framework/'
+FORBIDDEN_RE='/(Sparkle|AppKit|ApplicationServices|ScreenCaptureKit|OSAKit|CoreGraphics)\.framework/'
 for bin in \
   "${DIST_DIR}/janus" \
   "${DIST_DIR}/janus-mcp" \
