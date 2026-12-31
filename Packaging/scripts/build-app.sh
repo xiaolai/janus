@@ -8,6 +8,7 @@ cd "${REPO_ROOT}"
 DIST_DIR="${REPO_ROOT}/dist"
 ENTITLEMENTS="${REPO_ROOT}/Packaging/JanusHost.entitlements"
 HOST_PLIST="${REPO_ROOT}/Packaging/Info.plist"
+HOST_LAUNCHAGENT_PLIST="${REPO_ROOT}/Packaging/launchd/com.lixiaolai.janus.host.plist"
 
 if [[ ! -f "${HOST_PLIST}" ]]; then
   echo "error: missing ${HOST_PLIST}" >&2
@@ -15,6 +16,10 @@ if [[ ! -f "${HOST_PLIST}" ]]; then
 fi
 if [[ ! -f "${ENTITLEMENTS}" ]]; then
   echo "error: missing ${ENTITLEMENTS}" >&2
+  exit 1
+fi
+if [[ ! -f "${HOST_LAUNCHAGENT_PLIST}" ]]; then
+  echo "error: missing ${HOST_LAUNCHAGENT_PLIST}" >&2
   exit 1
 fi
 
@@ -38,7 +43,7 @@ fi
 
 echo "Signing mode: ${SIGN_MODE}"
 
-PRODUCTS=(JanusHostApp janus janus-mcp JanusTestTargetApp)
+PRODUCTS=(JanusHostApp janus janus-mcp janus-vm-guest JanusTestTargetApp)
 for product in "${PRODUCTS[@]}"; do
   echo "Building release product: ${product}"
   swift build -c release --product "${product}"
@@ -57,16 +62,42 @@ mkdir -p "${DIST_DIR}"
 
 # Assemble JanusHost.app
 HOST_APP="${DIST_DIR}/JanusHost.app"
-mkdir -p "${HOST_APP}/Contents/MacOS"
+mkdir -p "${HOST_APP}/Contents/MacOS" "${HOST_APP}/Contents/Library/LaunchAgents"
 cp -f "${BIN_DIR}/JanusHostApp" "${HOST_APP}/Contents/MacOS/JanusHostApp"
 chmod 755 "${HOST_APP}/Contents/MacOS/JanusHostApp"
 cp -f "${HOST_PLIST}" "${HOST_APP}/Contents/Info.plist"
 printf 'APPL????' > "${HOST_APP}/Contents/PkgInfo"
 
-# Copy thin CLI & MCP adapters
+EMBEDDED_AGENT_PLIST="${HOST_APP}/Contents/Library/LaunchAgents/com.lixiaolai.janus.host.plist"
+python3 - "${HOST_LAUNCHAGENT_PLIST}" "${EMBEDDED_AGENT_PLIST}" <<'PY'
+import pathlib
+import plistlib
+import sys
+
+src = pathlib.Path(sys.argv[1])
+dst = pathlib.Path(sys.argv[2])
+with src.open("rb") as fh:
+    data = plistlib.load(fh)
+
+data.pop("ProgramArguments", None)
+data["BundleProgram"] = "Contents/MacOS/JanusHostApp"
+data["Label"] = "com.lixiaolai.janus.host"
+data["LimitLoadToSessionType"] = "Aqua"
+data["ProcessType"] = "Interactive"
+data["KeepAlive"] = {"SuccessfulExit": False}
+data["Umask"] = 63
+
+with dst.open("wb") as fh:
+    plistlib.dump(data, fh, sort_keys=True)
+PY
+plutil -lint "${EMBEDDED_AGENT_PLIST}" >/dev/null
+
+# Copy thin CLI & MCP adapters and VM guest helper
+mkdir -p "${DIST_DIR}/bin"
 cp -f "${BIN_DIR}/janus" "${DIST_DIR}/janus"
 cp -f "${BIN_DIR}/janus-mcp" "${DIST_DIR}/janus-mcp"
-chmod 755 "${DIST_DIR}/janus" "${DIST_DIR}/janus-mcp"
+cp -f "${BIN_DIR}/janus-vm-guest" "${DIST_DIR}/bin/janus-vm-guest"
+chmod 755 "${DIST_DIR}/janus" "${DIST_DIR}/janus-mcp" "${DIST_DIR}/bin/janus-vm-guest"
 
 # Assemble JanusTestTargetApp.app
 TEST_APP="${DIST_DIR}/JanusTestTargetApp.app"
@@ -117,6 +148,9 @@ codesign "${COMMON_SIGN_ARGS[@]}" --identifier "com.lixiaolai.janus.cli" --sign 
 echo "Signing dist/janus-mcp"
 codesign "${COMMON_SIGN_ARGS[@]}" --identifier "com.lixiaolai.janus.mcp" --sign "${SIGN_IDENTITY}" "${DIST_DIR}/janus-mcp" >/dev/null
 
+echo "Signing dist/bin/janus-vm-guest"
+codesign "${COMMON_SIGN_ARGS[@]}" --identifier "com.lixiaolai.janus.vm-guest" --sign "${SIGN_IDENTITY}" "${DIST_DIR}/bin/janus-vm-guest" >/dev/null
+
 echo "Signing dist/JanusTestTargetApp.app"
 codesign "${COMMON_SIGN_ARGS[@]}" --sign "${SIGN_IDENTITY}" "${TEST_APP}" >/dev/null
 
@@ -124,6 +158,7 @@ echo "Verifying signatures"
 codesign --verify --deep --strict "${HOST_APP}"
 codesign --verify --strict "${DIST_DIR}/janus"
 codesign --verify --strict "${DIST_DIR}/janus-mcp"
+codesign --verify --strict "${DIST_DIR}/bin/janus-vm-guest"
 codesign --verify --deep --strict "${TEST_APP}"
 
 echo "Checking privilege-boundary linkages via otool -L"

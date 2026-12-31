@@ -11,6 +11,9 @@ struct JanusHostApp: App {
 
     init() {
         let options = DaemonOptions.parse(arguments: CommandLine.arguments)
+        if let agentAction = options.agentAction {
+            AgentServiceManager.runAndExit(action: agentAction)
+        }
         if options.daemonOnly {
             RuntimeFactory.runDaemonAndExit(options: options)
         }

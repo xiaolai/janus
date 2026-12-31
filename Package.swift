@@ -14,9 +14,11 @@ let package = Package(
         .library(name: "JanusCapabilityAX", targets: ["JanusCapabilityAX"]),
         .library(name: "JanusCapabilityIdentity", targets: ["JanusCapabilityIdentity"]),
         .library(name: "JanusCapabilityCapture", targets: ["JanusCapabilityCapture"]),
+        .library(name: "JanusVMGuestCore", targets: ["JanusVMGuestCore"]),
         .executable(name: "JanusHostApp", targets: ["JanusHostApp"]),
         .executable(name: "janus", targets: ["JanusCLI"]),
         .executable(name: "janus-mcp", targets: ["JanusMCP"]),
+        .executable(name: "janus-vm-guest", targets: ["JanusVMGuest"]),
         .executable(name: "JanusTestTargetApp", targets: ["JanusTestTargetApp"]),
     ],
     targets: [
@@ -53,6 +55,17 @@ let package = Package(
             name: "JanusCapabilityCapture",
             dependencies: ["JanusHostCore", "JanusProtocol", "JanusPolicy", "JanusTransport", "JanusCapabilityIdentity"]
         ),
+        .target(
+            name: "JanusVMGuestCore",
+            dependencies: [
+                "JanusProtocol",
+                "JanusPolicy",
+                "JanusHostCore",
+                "JanusCapabilityIdentity",
+                "JanusCapabilityAX",
+                "JanusCapabilityCapture",
+            ]
+        ),
 
         // Layer 4 — Thin CLI/MCP adapters & signed SwiftUI host app
         .executableTarget(
@@ -74,6 +87,10 @@ let package = Package(
         .executableTarget(
             name: "JanusMCP",
             dependencies: ["JanusProtocol", "JanusTransport"]
+        ),
+        .executableTarget(
+            name: "JanusVMGuest",
+            dependencies: ["JanusVMGuestCore"]
         ),
 
         // Controllable synthetic test target app (fixture only)
@@ -98,11 +115,15 @@ let package = Package(
         ),
         .testTarget(
             name: "JanusHostCoreTests",
-            dependencies: ["JanusHostCore", "JanusCapabilityCapture", "JanusProtocol", "JanusPolicy", "JanusTransport"]
+            dependencies: ["JanusHostCore", "JanusCapabilityAX", "JanusCapabilityCapture", "JanusProtocol", "JanusPolicy", "JanusTransport"]
         ),
         .testTarget(
             name: "JanusMCPTests",
             dependencies: ["JanusProtocol", "JanusPolicy", "JanusTransport", "JanusHostCore", "JanusMCP"]
+        ),
+        .testTarget(
+            name: "JanusVMGuestTests",
+            dependencies: ["JanusVMGuestCore", "JanusProtocol"]
         ),
     ]
 )

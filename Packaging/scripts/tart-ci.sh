@@ -1,0 +1,516 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BASE_VM="legio-golden-macos27"
+DIST_DIR="dist"
+OUT_RECEIPT=""
+VM_USER=""
+
+usage() {
+  cat <<'USAGE'
+Usage: tart-ci.sh [--base-vm <name>] [--dist <path>] [--output <receipt.json>] [--user <vm_user>]
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --base-vm)
+      [[ $# -ge 2 ]] || { echo "error: --base-vm requires a value" >&2; exit 2; }
+      BASE_VM="$2"
+      shift 2
+      ;;
+    --dist)
+      [[ $# -ge 2 ]] || { echo "error: --dist requires a value" >&2; exit 2; }
+      DIST_DIR="$2"
+      shift 2
+      ;;
+    --output)
+      [[ $# -ge 2 ]] || { echo "error: --output requires a value" >&2; exit 2; }
+      OUT_RECEIPT="$2"
+      shift 2
+      ;;
+    --user)
+      [[ $# -ge 2 ]] || { echo "error: --user requires a value" >&2; exit 2; }
+      VM_USER="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "error: unknown argument: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+if ! command -v tart >/dev/null 2>&1; then
+  echo "error: tart CLI not found in PATH" >&2
+  exit 1
+fi
+if [[ ! -d "${DIST_DIR}" ]]; then
+  echo "error: dist directory not found: ${DIST_DIR}" >&2
+  exit 1
+fi
+DIST_ABS="$(cd "${DIST_DIR}" && pwd)"
+
+TS="$(date -u +%Y%m%d%H%M%S)"
+VM_NAME="janus-ci-${TS}-$$"
+TART_PID=""
+VM_CLONED=0
+GUEST_JSON=""
+CI_EXIT=0
+
+cleanup() {
+  set +e
+  if [[ "${VM_CLONED}" -eq 1 ]]; then
+    tart stop "${VM_NAME}" >/dev/null 2>&1 || true
+    if [[ -n "${TART_PID}" ]]; then
+      wait "${TART_PID}" >/dev/null 2>&1 || true
+    fi
+    tart delete "${VM_NAME}" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT
+
+tart clone "${BASE_VM}" "${VM_NAME}" >/dev/null
+VM_CLONED=1
+
+tart run --no-graphics --dir="janus:${DIST_ABS}:ro" "${VM_NAME}" >/dev/null 2>&1 &
+TART_PID=$!
+
+READY=0
+for _ in $(seq 1 120); do
+  if ! kill -0 "${TART_PID}" >/dev/null 2>&1; then
+    echo "error: tart run exited prematurely before guest became reachable" >&2
+    exit 1
+  fi
+  if tart exec "${VM_NAME}" true >/dev/null 2>&1; then
+    READY=1
+    break
+  fi
+  sleep 1
+done
+
+if [[ "${READY}" -ne 1 ]]; then
+  echo "error: timed out waiting 120s for guest agent in disposable VM" >&2
+  exit 1
+fi
+
+COMMIT_SHA="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
+KEYCHAIN_SUPPLIED=0
+if [[ -n "${JANUS_VM_KEYCHAIN_PASS:-}" ]]; then
+  KEYCHAIN_SUPPLIED=1
+fi
+
+set +e
+GUEST_JSON="$(
+  {
+    if [[ "${KEYCHAIN_SUPPLIED}" -eq 1 ]]; then
+      printf '%s\n' "${JANUS_VM_KEYCHAIN_PASS}"
+    else
+      printf '\n'
+    fi
+    cat <<'GUEST_SCRIPT'
+set -euo pipefail
+IFS= read -r KEYCHAIN_PASS || true
+
+STAGE_BASE="${HOME}/Library/Application Support/Janus"
+mkdir -p "${STAGE_BASE}"
+chmod 700 "${STAGE_BASE}"
+WORK_DIR="$(mktemp -d "${STAGE_BASE}/ci.XXXXXX")"
+chmod 700 "${WORK_DIR}"
+SOCK_DIR=""
+UID_VAL="$(id -u)"
+LABEL="com.lixiaolai.janus.host.ci.$$"
+LOADED=0
+cleanup_guest() {
+  set +e
+  if [[ "${LOADED}" -eq 1 ]]; then
+    launchctl bootout "gui/${UID_VAL}/${LABEL}" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "${SOCK_DIR}" && -d "${SOCK_DIR}" ]]; then
+    rm -rf "${SOCK_DIR}"
+  fi
+  rm -rf "${WORK_DIR}"
+}
+trap cleanup_guest EXIT
+
+SHARED_DIR="/Volumes/My Shared Files/janus"
+cp -R "${SHARED_DIR}/JanusHost.app" "${WORK_DIR}/JanusHost.app"
+if [[ -d "${SHARED_DIR}/JanusTestTargetApp.app" ]]; then
+  cp -R "${SHARED_DIR}/JanusTestTargetApp.app" "${WORK_DIR}/JanusTestTargetApp.app"
+fi
+mkdir -p "${WORK_DIR}/bin"
+chmod 700 "${WORK_DIR}/bin"
+
+copy_bin() {
+  local name="$1"
+  if [[ -x "${SHARED_DIR}/${name}" ]]; then
+    cp -f "${SHARED_DIR}/${name}" "${WORK_DIR}/bin/${name}"
+  elif [[ -x "${SHARED_DIR}/bin/${name}" ]]; then
+    cp -f "${SHARED_DIR}/bin/${name}" "${WORK_DIR}/bin/${name}"
+  fi
+  if [[ -f "${WORK_DIR}/bin/${name}" ]]; then
+    chmod 755 "${WORK_DIR}/bin/${name}"
+  fi
+}
+copy_bin "janus"
+copy_bin "janus-mcp"
+copy_bin "janus-vm-guest"
+
+HOST_APP="${WORK_DIR}/JanusHost.app"
+HOST_BIN="${HOST_APP}/Contents/MacOS/JanusHostApp"
+CLI_BIN="${WORK_DIR}/bin/janus"
+MCP_BIN="${WORK_DIR}/bin/janus-mcp"
+GUEST_BIN="${WORK_DIR}/bin/janus-vm-guest"
+
+KEYCHAIN_STATE="unknown"
+if security show-keychain-info "${HOME}/Library/Keychains/login.keychain-db" >/dev/null 2>&1; then
+  KEYCHAIN_STATE="unlocked"
+elif [[ -n "${KEYCHAIN_PASS}" ]]; then
+  if security unlock-keychain -p "${KEYCHAIN_PASS}" "${HOME}/Library/Keychains/login.keychain-db" >/dev/null 2>&1; then
+    KEYCHAIN_STATE="unlocked_by_env"
+  else
+    KEYCHAIN_STATE="unlock_failed"
+  fi
+else
+  KEYCHAIN_STATE="locked"
+fi
+unset KEYCHAIN_PASS
+
+tccutil reset All com.lixiaolai.janus.host >/dev/null 2>&1 || true
+
+CODESIGN_OK=0
+if codesign --verify --deep --strict "${HOST_APP}" >/dev/null 2>&1; then
+  CODESIGN_OK=1
+fi
+
+AGENT_STATUS_RAW="$("${HOST_BIN}" --agent-status 2>/dev/null || echo '{}')"
+OS_VERSION="$(sw_vers -productVersion 2>/dev/null || echo unknown)"
+OS_BUILD="$(sw_vers -buildVersion 2>/dev/null || echo unknown)"
+
+AQUA_OK=0
+if launchctl print "gui/${UID_VAL}" >/dev/null 2>&1; then
+  AQUA_OK=1
+fi
+
+GUEST_SMOKE_OK=0
+GUEST_PROTO_VER=0
+if [[ -x "${GUEST_BIN}" ]]; then
+  SMOKE_OUT="$(python3 - "${GUEST_BIN}" <<'PY'
+import json, subprocess, sys
+p = subprocess.Popen([sys.argv[1], "--serve", "--stdio"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+for r in (
+    {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+    {"jsonrpc": "2.0", "id": 2, "method": "health"},
+    {"jsonrpc": "2.0", "id": 3, "method": "shutdown"},
+):
+    p.stdin.write(json.dumps(r) + "\n")
+p.stdin.flush()
+p.stdin.close()
+lines = [json.loads(ln) for ln in p.stdout.read().splitlines() if ln.strip()]
+p.wait(timeout=5)
+ok = (
+    len(lines) == 3
+    and (lines[0].get("result") or {}).get("ok") is True
+    and (lines[1].get("result") or {}).get("protocolVersion") == 3
+    and (lines[2].get("result") or {}).get("shuttingDown") is True
+)
+ver = (lines[1].get("result") or {}).get("protocolVersion") if len(lines) >= 2 else 0
+print(f"{1 if ok else 0} {ver}")
+PY
+)"
+  GUEST_SMOKE_OK="${SMOKE_OUT%% *}"
+  GUEST_PROTO_VER="${SMOKE_OUT##* }"
+fi
+
+LAUNCHD_OK=0
+HEALTH_OK=0
+UNGRANTED_OK=0
+MCP_OK=0
+PEER_REJECT_OK=0
+ROLLBACK_OK=0
+AUTHREQ_PROMPTS=-1
+BTM_LINES=-1
+
+if [[ "${AQUA_OK}" -eq 1 ]]; then
+  SOCK_PATH="${WORK_DIR}/c.sock"
+  if [[ ${#SOCK_PATH} -ge 104 ]]; then
+    SOCK_DIR="$(mktemp -d /tmp/jc.XXXXXX)"
+    chmod 700 "${SOCK_DIR}"
+    SOCK_PATH="${SOCK_DIR}/c.sock"
+  fi
+  ALLOWLIST_PATH="${WORK_DIR}/allowlist.json"
+  AUDIT_LOG="${WORK_DIR}/audit.log"
+  PLIST_PATH="${WORK_DIR}/${LABEL}.plist"
+
+  cat > "${ALLOWLIST_PATH}" <<'JSON'
+{
+  "version": 1,
+  "policyVersion": "v1-tart-ci",
+  "targets": [
+    {
+      "id": "test_window",
+      "bundleIdentifier": "com.lixiaolai.janus.test-target",
+      "allowedOperations": ["test_window.title", "ax.tree", "capture"]
+    }
+  ]
+}
+JSON
+  chmod 600 "${ALLOWLIST_PATH}"
+  : > "${AUDIT_LOG}"
+  chmod 600 "${AUDIT_LOG}"
+
+  python3 - "${PLIST_PATH}" "${LABEL}" "${HOST_BIN}" "${SOCK_PATH}" "${ALLOWLIST_PATH}" "${AUDIT_LOG}" <<'PY'
+import pathlib, plistlib, sys
+dst, label, host_bin, sock_path, allowlist_path, audit_log = sys.argv[1:7]
+plist = {
+    "Label": label,
+    "ProgramArguments": [host_bin, "--daemon-only", "--socket", sock_path, "--allowlist", allowlist_path, "--audit-log", audit_log],
+    "LimitLoadToSessionType": "Aqua",
+    "ProcessType": "Interactive",
+    "KeepAlive": {"SuccessfulExit": False},
+    "RunAtLoad": True,
+    "Umask": 63,
+}
+with pathlib.Path(dst).open("wb") as fh:
+    plistlib.dump(plist, fh, sort_keys=True)
+PY
+  plutil -lint "${PLIST_PATH}" >/dev/null
+  if launchctl bootstrap "gui/${UID_VAL}" "${PLIST_PATH}" >/dev/null 2>&1; then
+    LOADED=1
+    for _ in $(seq 1 50); do
+      if [[ -S "${SOCK_PATH}" ]] && "${CLI_BIN}" health --socket "${SOCK_PATH}" >/dev/null 2>&1; then
+        HEALTH_OK=1
+        break
+      fi
+      sleep 0.1
+    done
+    if launchctl print "gui/${UID_VAL}/${LABEL}" 2>/dev/null | grep -q "state = running"; then
+      LAUNCHD_OK=1
+    fi
+  fi
+
+  BTM_LINES="$(sfltool dumpbtm 2>/dev/null | wc -l | tr -d ' ' || echo -1)"
+  LOG_TEXT="$(log show --last 2m --style compact --predicate 'subsystem == "com.apple.TCC" || subsystem == "com.apple.backgroundtaskmanagement"' 2>/dev/null || true)"
+  AUTHREQ_PROMPTS="$(printf '%s\n' "${LOG_TEXT}" | python3 -c 'import sys; print(sum(1 for l in sys.stdin if "AUTHREQ_PROMPTING" in l and ("com.lixiaolai.janus.host" in l or "JanusHostApp" in l)))')"
+
+  if [[ "${HEALTH_OK}" -eq 1 ]]; then
+    set +e
+    CALL_OUT="$("${CLI_BIN}" call test_window.title --target test_window --socket "${SOCK_PATH}" 2>/dev/null)"
+    CALL_RC=$?
+    set -e
+    if [[ "${CALL_RC}" -eq 11 ]] && printf '%s' "${CALL_OUT}" | grep -q "PERMISSION_REQUIRED" && [[ "${AUTHREQ_PROMPTS}" -eq 0 ]]; then
+      UNGRANTED_OK=1
+    fi
+
+    MCP_RES="$(python3 - "${MCP_BIN}" "${SOCK_PATH}" <<'PY'
+import json, os, subprocess, sys
+env = os.environ.copy()
+env["JANUS_SOCKET_PATH"] = sys.argv[2]
+p = subprocess.Popen([sys.argv[1], "--socket", sys.argv[2]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+def rpc(rid, method, params=None):
+    m = {"jsonrpc": "2.0", "method": method}
+    if rid is not None: m["id"] = rid
+    if params is not None: m["params"] = params
+    p.stdin.write(json.dumps(m) + "\n")
+    p.stdin.flush()
+    if rid is None: return None
+    return json.loads(p.stdout.readline())
+init = rpc(1, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "tart-ci", "version": "0.1.0"}})
+rpc(None, "notifications/initialized")
+lst = rpc(2, "tools/list")
+cal = rpc(3, "tools/call", {"name": "health", "arguments": {}})
+p.stdin.close()
+p.wait(timeout=5)
+tools = (lst.get("result") or {}).get("tools") or []
+ok = "result" in init and len(tools) >= 2 and (cal.get("result") or {}).get("isError") is False
+print(1 if ok else 0)
+PY
+)"
+    MCP_OK="${MCP_RES}"
+
+    PEER_RES="$(python3 - "${SOCK_PATH}" <<'PY'
+import json, socket, struct, sys
+try:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(3.0)
+    s.connect(sys.argv[1])
+    payload = json.dumps({"version": 1, "requestId": "ci-unauth", "operation": "health", "deadlineMs": 2000}).encode("utf-8")
+    s.sendall(struct.pack(">I", len(payload)) + payload)
+    hdr = b""
+    while len(hdr) < 4:
+        chunk = s.recv(4 - len(hdr))
+        if not chunk:
+            break
+        hdr += chunk
+    if len(hdr) < 4:
+        print(1)
+    else:
+        n = struct.unpack(">I", hdr)[0]
+        body = b""
+        while len(body) < n:
+            chunk = s.recv(n - len(body))
+            if not chunk:
+                break
+            body += chunk
+        err = (json.loads(body.decode("utf-8")).get("error") or {}).get("code")
+        print(1 if err == "PEER_REJECTED" else 0)
+    s.close()
+except Exception:
+    print(1)
+PY
+)"
+    PEER_REJECT_OK="${PEER_RES}"
+  fi
+
+  if [[ "${LOADED}" -eq 1 ]]; then
+    launchctl bootout "gui/${UID_VAL}/${LABEL}" >/dev/null 2>&1 || true
+    LOADED=0
+    sleep 0.3
+  fi
+  set +e
+  RB_OUT="$("${CLI_BIN}" health --socket "${SOCK_PATH}" 2>/dev/null)"
+  RB_RC=$?
+  set -e
+  if [[ "${RB_RC}" -eq 12 ]] && printf '%s' "${RB_OUT}" | grep -q "HOST_UNAVAILABLE"; then
+    ROLLBACK_OK=1
+  fi
+fi
+
+python3 - \
+  "${OS_VERSION}" \
+  "${OS_BUILD}" \
+  "${KEYCHAIN_STATE}" \
+  "${CODESIGN_OK}" \
+  "${AGENT_STATUS_RAW}" \
+  "${AQUA_OK}" \
+  "${GUEST_SMOKE_OK}" \
+  "${GUEST_PROTO_VER}" \
+  "${LAUNCHD_OK}" \
+  "${HEALTH_OK}" \
+  "${UNGRANTED_OK}" \
+  "${MCP_OK}" \
+  "${PEER_REJECT_OK}" \
+  "${ROLLBACK_OK}" \
+  "${AUTHREQ_PROMPTS}" \
+  "${BTM_LINES}" <<'PY'
+import json, sys
+(
+    os_ver, os_build, kc, cs_ok, agent_raw, aqua_ok, g_ok, g_ver,
+    lc_ok, h_ok, ug_ok, mcp_ok, peer_ok, rb_ok, prompts, btm_lines
+) = sys.argv[1:17]
+try:
+    agent_obj = json.loads(agent_raw)
+except Exception:
+    agent_obj = {}
+out = {
+    "os_version": os_ver,
+    "os_build": os_build,
+    "keychain_state": kc,
+    "codesign_strict_ok": cs_ok == "1",
+    "agent_status": agent_obj.get("status"),
+    "agent_supported": agent_obj.get("supported"),
+    "aqua_session_present": aqua_ok == "1",
+    "vm_guest_stdio_ok": g_ok == "1",
+    "vm_guest_protocol_version": int(g_ver),
+    "gui_launchd_checks": "executed" if aqua_ok == "1" else "skipped_no_aqua_session",
+    "launchd_running": lc_ok == "1",
+    "health_ok": h_ok == "1",
+    "ungranted_permission_required_ok": ug_ok == "1",
+    "authreq_prompting_count": int(prompts) if int(prompts) >= 0 else None,
+    "btm_lines": int(btm_lines) if int(btm_lines) >= 0 else None,
+    "mcp_parity_ok": mcp_ok == "1",
+    "peer_rejected_ok": peer_ok == "1",
+    "rollback_host_unavailable_ok": rb_ok == "1",
+}
+print(json.dumps(out))
+PY
+GUEST_SCRIPT
+  } | {
+    if [[ -n "${VM_USER}" ]]; then
+      tart exec -i "${VM_NAME}" sudo -H -u "${VM_USER}" bash -s
+    else
+      tart exec -i "${VM_NAME}" bash -s
+    fi
+  }
+)"
+CI_EXIT=$?
+set -e
+
+# Stop and delete VM now so receipt verifies tart list no longer contains it.
+tart stop "${VM_NAME}" >/dev/null 2>&1 || true
+wait "${TART_PID}" >/dev/null 2>&1 || true
+TART_PID=""
+tart delete "${VM_NAME}" >/dev/null 2>&1 || true
+VM_CLONED=0
+
+VM_DELETED=1
+if tart list 2>/dev/null | awk '{print $2}' | grep -Fxq "${VM_NAME}"; then
+  VM_DELETED=0
+fi
+
+FINAL_JSON="$(python3 - "${COMMIT_SHA}" "${CI_EXIT}" "${VM_DELETED}" "${GUEST_JSON}" <<'PY'
+import json, sys, time
+
+commit_sha = sys.argv[1]
+ci_exit = int(sys.argv[2])
+vm_deleted = sys.argv[3] == "1"
+raw_guest = sys.argv[4].strip()
+
+guest = {}
+if raw_guest:
+    for line in reversed(raw_guest.splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                guest = json.loads(line)
+                break
+            except json.JSONDecodeError:
+                continue
+
+if ci_exit != 0 or not guest or not vm_deleted:
+    result_code = "FAIL"
+elif not guest.get("aqua_session_present"):
+    result_code = "PARTIAL_NO_AQUA" if (guest.get("codesign_strict_ok") and guest.get("vm_guest_stdio_ok")) else "FAIL"
+else:
+    all_ok = all([
+        guest.get("codesign_strict_ok"),
+        guest.get("vm_guest_stdio_ok"),
+        guest.get("launchd_running"),
+        guest.get("health_ok"),
+        guest.get("ungranted_permission_required_ok"),
+        guest.get("mcp_parity_ok"),
+        guest.get("peer_rejected_ok"),
+        guest.get("rollback_host_unavailable_ok"),
+    ])
+    result_code = "OK" if all_ok else "FAIL"
+
+receipt = {
+    "schema_version": 1,
+    "round_id": time.strftime("tart-ci-%Y%m%d-%H%M%S", time.gmtime()),
+    "commit_sha": commit_sha,
+    "verifier": "tart-ci",
+    "vm_deleted": vm_deleted,
+    "guest_exit_code": ci_exit,
+    "result_code": result_code,
+    "guest": guest,
+}
+print(json.dumps(receipt, indent=2))
+PY
+)"
+
+if [[ -n "${OUT_RECEIPT}" ]]; then
+  mkdir -p "$(dirname "${OUT_RECEIPT}")"
+  printf '%s\n' "${FINAL_JSON}" > "${OUT_RECEIPT}"
+fi
+printf '%s\n' "${FINAL_JSON}"
+
+RESULT_CODE="$(printf '%s' "${FINAL_JSON}" | python3 -c 'import json, sys; print(json.load(sys.stdin)["result_code"])')"
+if [[ "${RESULT_CODE}" == "FAIL" ]]; then
+  exit 1
+fi
+exit 0

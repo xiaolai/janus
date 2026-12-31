@@ -8,6 +8,12 @@ import JanusPolicy
 import JanusProtocol
 import JanusTransport
 
+enum AgentAction: Sendable {
+    case status
+    case register
+    case unregister
+}
+
 struct DaemonOptions: Sendable {
     static let defaultAllowedPeerBundleIDs: Set<String> = [
         "com.lixiaolai.janus.cli",
@@ -15,6 +21,7 @@ struct DaemonOptions: Sendable {
     ]
 
     var daemonOnly: Bool = false
+    var agentAction: AgentAction? = nil
     var socketPath: String = JanusSocketPath.defaultPath
     var allowlistPath: String = JanusSocketPath.defaultAllowlistPath
     var auditLogPath: String = JanusSocketPath.defaultAuditLogPath
@@ -31,6 +38,12 @@ struct DaemonOptions: Sendable {
             switch arg {
             case "--daemon-only":
                 opts.daemonOnly = true
+            case "--agent-status":
+                opts.agentAction = .status
+            case "--register-agent":
+                opts.agentAction = .register
+            case "--unregister-agent":
+                opts.agentAction = .unregister
             case "--allow-adhoc-dev":
                 opts.allowAdhocDev = true
             case "--socket":
