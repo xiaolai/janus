@@ -53,5 +53,7 @@ enum JanusHostTokens {
 
     // MARK: - Motion & Refresh
     static let refreshIntervalSeconds: TimeInterval = 2.0
+    static let elevationActivePollSeconds: Int = 2
+    static let elevationIdlePollSeconds: Int = 5
     static let motionDurationFast: Double = 0.18
 }

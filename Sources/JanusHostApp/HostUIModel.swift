@@ -55,6 +55,24 @@ enum JanusOperationDisplay {
     }
 }
 
+private final class ExpiryObserverBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: Task<Void, Never>?
+
+    func replace(with next: Task<Void, Never>?) {
+        let previous = lock.withLock {
+            let old = task
+            task = next
+            return old
+        }
+        previous?.cancel()
+    }
+
+    func cancel() {
+        replace(with: nil)
+    }
+}
+
 @MainActor
 @Observable
 final class HostUIModel {
@@ -75,6 +93,7 @@ final class HostUIModel {
     @ObservationIgnored let socketPath: String
     @ObservationIgnored let auditLogPath: String
     @ObservationIgnored let tccFixtureDBPath: String?
+    @ObservationIgnored private let expiryObserverBox = ExpiryObserverBox()
 
     private(set) var health: HealthReport?
     private(set) var allowlistStatus: AllowlistFileStore.FileStatus
@@ -112,6 +131,43 @@ final class HostUIModel {
             lockoutRemainingSeconds: 0,
             activeLeases: []
         )
+
+        if let runtime {
+            runtime.onElevationStateChanged = { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.refreshElevationState()
+                }
+            }
+            startElevationExpiryObserver()
+        }
+    }
+
+    deinit {
+        expiryObserverBox.cancel()
+    }
+
+    private func startElevationExpiryObserver() {
+        let task = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                let pollSeconds = self.activeElevationLeaseCount > 0
+                    ? JanusHostTokens.elevationActivePollSeconds
+                    : JanusHostTokens.elevationIdlePollSeconds
+                try? await Task.sleep(for: .seconds(pollSeconds))
+                guard !Task.isCancelled else { return }
+                self.refreshElevationState()
+            }
+        }
+        expiryObserverBox.replace(with: task)
+    }
+
+    func refreshElevationState() {
+        guard let runtime else { return }
+        let nextElevation = runtime.elevationStatusSnapshot()
+        if elevationStatus != nextElevation {
+            elevationStatus = nextElevation
+            health = runtime.buildHealthReport()
+        }
     }
 
     var isTCCFixtureMode: Bool {
@@ -296,13 +352,15 @@ final class HostUIModel {
             return "Step-Up Auth is locked out for \(remaining)s."
         }
 
-        var authorized = hasActiveTCCResetLease
+        var authorized = runtime.leaseStore.hasActiveLease(for: JanusOperation.tccReset)
         if !authorized {
             guard let rawCode = totpCode?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !rawCode.isEmpty else {
+                refresh()
                 return "An active elevation lease or 6-digit TOTP code is required."
             }
             guard let secret = (try? runtime.totpStore?.loadSeed()) ?? nil else {
+                refresh()
                 return "Unable to load TOTP secret from Keychain."
             }
             switch runtime.totpVerifier.verify(code: rawCode, secret: secret) {
@@ -364,20 +422,43 @@ final class HostUIModel {
         }.value
 
         let durationMs = Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000)
+        let auditResultCode: String
+        switch outcome {
+        case .finished(let reset, _, _):
+            auditResultCode = reset ? "OK" : "INTERNAL_ERROR"
+        case .manual:
+            auditResultCode = "INVALID_REQUEST"
+        case .failed(let detail):
+            if detail == "tccutil_timeout" {
+                auditResultCode = "DEADLINE_EXCEEDED"
+            } else if detail == "tcc_service_not_allowlisted" {
+                auditResultCode = "POLICY_DENIED"
+            } else {
+                auditResultCode = "INTERNAL_ERROR"
+            }
+        }
+
+        let record = AuditRecord(
+            requestId: "ui-\(UUID().uuidString.lowercased())",
+            peerBundle: "com.lixiaolai.janus.host",
+            peerUID: UInt32(getuid()),
+            operation: JanusOperation.tccReset,
+            durationMs: max(0, durationMs),
+            resultCode: auditResultCode,
+            policyVersion: activePolicyVersion,
+            attributionId: nil
+        )
+        do {
+            try runtime.auditLog.append(record)
+        } catch {
+            let msg = "Audit log write failed (audit_write_failed)."
+            tccFeedback = FeedbackMessage(text: msg, isError: true)
+            refresh()
+            return msg
+        }
+
         switch outcome {
         case .finished(let reset, let exitCode, _):
-            let record = AuditRecord(
-                requestId: "ui-\(UUID().uuidString.lowercased())",
-                peerBundle: "com.lixiaolai.janus.host",
-                peerUID: UInt32(getuid()),
-                operation: JanusOperation.tccReset,
-                durationMs: max(0, durationMs),
-                resultCode: reset ? "OK" : "INTERNAL_ERROR",
-                policyVersion: activePolicyVersion,
-                attributionId: nil
-            )
-            try? runtime.auditLog.append(record)
-
             if reset {
                 tccFeedback = FeedbackMessage(
                     text: "Reset \(entry.service) for \(entry.client).",
@@ -428,24 +509,25 @@ final class HostUIModel {
             return "Enter a valid 6-digit code from your authenticator app."
         }
 
-        let probeVerifier = TOTPVerifier()
-        switch probeVerifier.verify(code: trimmed, secret: staged.secretData) {
-        case .valid:
-            do {
-                try store.saveSeed(staged.secretData)
-                runtime.totpVerifier.reset()
-                _ = runtime.revokeAllElevationLeases()
-                elevationFeedback = FeedbackMessage(
-                    text: "TOTP step-up authentication enrolled in Keychain.",
-                    isError: false
-                )
-                refresh()
-                return nil
-            } catch {
-                return "Failed to store TOTP secret in Keychain (\(String(describing: error)))."
-            }
-        case .invalidCode, .replayed, .lockedOut:
+        guard let matchedStep = runtime.totpVerifier.verifyEnrollmentCode(
+            code: trimmed,
+            secret: staged.secretData
+        ) else {
             return "Verification code did not match. Check device time and re-enter the current 6-digit code."
+        }
+
+        do {
+            try store.saveSeed(staged.secretData)
+            runtime.totpVerifier.reset(lastAcceptedStep: matchedStep)
+            _ = runtime.revokeAllElevationLeases()
+            elevationFeedback = FeedbackMessage(
+                text: "TOTP step-up authentication enrolled in Keychain.",
+                isError: false
+            )
+            refresh()
+            return nil
+        } catch {
+            return "Failed to store TOTP secret in Keychain (\(String(describing: error)))."
         }
     }
 

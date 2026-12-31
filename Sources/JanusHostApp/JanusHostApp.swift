@@ -171,6 +171,9 @@ private struct MenuBarContentView: View {
                 Text("Policy Error: \(feedback.text)")
             }
         }
+        .task {
+            uiModel.refresh()
+        }
 
         Section {
             Button("Open Status & Settings…") {

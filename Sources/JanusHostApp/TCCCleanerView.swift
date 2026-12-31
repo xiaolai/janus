@@ -121,6 +121,14 @@ struct TCCCleanerSectionContent: View {
                         .foregroundStyle(.secondary)
                 }
 
+                if !result.skippedDatabases.isEmpty {
+                    LabeledContent("Skipped Databases") {
+                        Text(result.skippedDatabases.joined(separator: ", "))
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.orange)
+                    }
+                }
+
                 LabeledContent("Total Entries") {
                     Text("\(result.totalEntries)")
                         .monospacedDigit()
@@ -186,16 +194,26 @@ struct TCCCleanerSectionContent: View {
                 }
                 .padding(.vertical, JanusHostTokens.spacingSM)
             } else if items.isEmpty {
-                ContentUnavailableView {
-                    Label("No Matching Entries", systemImage: "checkmark.shield")
-                } description: {
-                    Text(
-                        selectedFilter == .all
-                            ? "No TCC access entries were found in the scanned databases."
-                            : "No entries match the \(selectedFilter.title) filter."
-                    )
+                if let result = uiModel.tccInspectResult,
+                   result.databasesRead.isEmpty && !result.skippedDatabases.isEmpty {
+                    ContentUnavailableView {
+                        Label("Unable to Read TCC Database", systemImage: "exclamationmark.triangle")
+                    } description: {
+                        Text("Could not open any TCC database (\(result.skippedDatabases.joined(separator: ", "))).")
+                    }
+                    .padding(.vertical, JanusHostTokens.spacingMD)
+                } else {
+                    ContentUnavailableView {
+                        Label("No Matching Entries", systemImage: "checkmark.shield")
+                    } description: {
+                        Text(
+                            selectedFilter == .all
+                                ? "No TCC access entries were found in the scanned databases."
+                                : "No entries match the \(selectedFilter.title) filter."
+                        )
+                    }
+                    .padding(.vertical, JanusHostTokens.spacingMD)
                 }
-                .padding(.vertical, JanusHostTokens.spacingMD)
             } else {
                 ForEach(items) { item in
                     entryRow(item.entry)
@@ -281,6 +299,7 @@ struct TCCCleanerSectionContent: View {
     private func entryActionButton(_ entry: TCCEntry) -> some View {
         if entry.resetSupported {
             Button("Reset") {
+                uiModel.refreshElevationState()
                 pendingResetEntry = entry
                 showingResetConfirmation = true
             }
@@ -297,14 +316,7 @@ struct TCCCleanerSectionContent: View {
 
     @ViewBuilder
     private func resetConfirmationActions(for entry: TCCEntry) -> some View {
-        if uiModel.isTCCFixtureMode {
-            Button("Verify Preview") {
-                Task {
-                    _ = await uiModel.performTCCReset(entry: entry, totpCode: nil)
-                }
-            }
-            Button("Cancel", role: .cancel) {}
-        } else if !uiModel.elevationStatus.totpEnrolled {
+        if !uiModel.elevationStatus.totpEnrolled {
             Button("Open Step-Up Auth") {
                 onSelectSection(.stepUpAuth)
             }
@@ -312,14 +324,26 @@ struct TCCCleanerSectionContent: View {
         } else if uiModel.elevationStatus.lockedOut {
             Button("OK", role: .cancel) {}
         } else if uiModel.hasActiveTCCResetLease {
-            Button("Reset Permission", role: .destructive) {
-                Task {
-                    _ = await uiModel.performTCCReset(entry: entry, totpCode: nil)
+            if uiModel.isTCCFixtureMode {
+                Button("Verify Preview") {
+                    Task {
+                        if let err = await uiModel.performTCCReset(entry: entry, totpCode: nil) {
+                            uiModel.tccFeedback = HostUIModel.FeedbackMessage(text: err, isError: true)
+                        }
+                    }
+                }
+            } else {
+                Button("Reset Permission", role: .destructive) {
+                    Task {
+                        if let err = await uiModel.performTCCReset(entry: entry, totpCode: nil) {
+                            uiModel.tccFeedback = HostUIModel.FeedbackMessage(text: err, isError: true)
+                        }
+                    }
                 }
             }
             Button("Cancel", role: .cancel) {}
         } else {
-            Button("Verify TOTP & Reset…") {
+            Button(uiModel.isTCCFixtureMode ? "Verify TOTP & Preview…" : "Verify TOTP & Reset…") {
                 itemAwaitingTOTP = TCCEntryRowItem(
                     id: "\(entry.scope)::\(entry.service)::\(entry.client)::\(entry.clientType)",
                     entry: entry
@@ -331,9 +355,6 @@ struct TCCCleanerSectionContent: View {
 
     private func resetConfirmationMessage(for entry: TCCEntry) -> Text {
         let serviceLabel = TCCCleanerDisplay.humanizeService(entry.service)
-        if uiModel.isTCCFixtureMode {
-            return Text("Fixture mode is a read-only preview. Proceeding runs the step-up check for \(serviceLabel) (\(entry.client)) without modifying your host TCC database.")
-        }
         if !uiModel.elevationStatus.totpEnrolled {
             return Text("Step-up TOTP authentication is not enrolled yet. Enroll TOTP in Step-Up Auth before resetting \(serviceLabel) for \(entry.client).")
         }
@@ -341,7 +362,13 @@ struct TCCCleanerSectionContent: View {
             return Text("Step-Up Auth is locked out for \(uiModel.elevationStatus.lockoutRemainingSeconds)s after repeated failed attempts.")
         }
         if uiModel.hasActiveTCCResetLease {
+            if uiModel.isTCCFixtureMode {
+                return Text("Fixture mode is a read-only preview. Verify step-up authorization for \(serviceLabel) (\(entry.client)) using your active elevation lease without modifying your host TCC database.")
+            }
             return Text("Reset \(serviceLabel) for \(entry.client) using your active elevation lease? This runs single-target /usr/bin/tccutil reset.")
+        }
+        if uiModel.isTCCFixtureMode {
+            return Text("Fixture mode is a read-only preview. Verifying step-up authorization for \(serviceLabel) (\(entry.client)) requires an active elevation lease or a 6-digit TOTP verification code.")
         }
         return Text("Resetting \(serviceLabel) for \(entry.client) requires an active elevation lease or a 6-digit TOTP verification code.")
     }
@@ -364,7 +391,7 @@ private struct StepUpTOTPResetSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("Authorize Single-Target TCC Reset")
+            Text(uiModel.isTCCFixtureMode ? "Authorize Fixture Preview" : "Authorize Single-Target TCC Reset")
                 .font(.headline)
                 .padding(.horizontal, JanusHostTokens.spacingXXL)
                 .padding(.top, JanusHostTokens.spacingXL)
@@ -382,9 +409,14 @@ private struct StepUpTOTPResetSheet: View {
                 Section("Step-Up Verification") {
                     TextField("6-digit TOTP code", text: $totpCode, prompt: Text("123456"))
                         .monospacedDigit()
-                    Text("Enter a 6-digit code from your authenticator app to authorize `/usr/bin/tccutil reset` for this single bundle ID.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Text(
+                        uiModel.isTCCFixtureMode
+                            ? "Enter a 6-digit code from your authenticator app to verify step-up authorization in fixture preview mode (host TCC.db unchanged)."
+                            : "Enter a 6-digit code from your authenticator app to authorize `/usr/bin/tccutil reset` for this single bundle ID."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
 
                 if let errorMessage {
@@ -418,15 +450,16 @@ private struct StepUpTOTPResetSheet: View {
 
     @ViewBuilder
     private var confirmButton: some View {
+        let label = uiModel.isTCCFixtureMode ? "Verify & Preview" : "Verify & Reset"
         if reduceTransparency {
-            Button("Verify & Reset") {
+            Button(label) {
                 submitReset()
             }
             .buttonStyle(.borderedProminent)
             .keyboardShortcut(.defaultAction)
             .disabled(isSubmitting || !TOTPEngine.isValidCodeFormat(trimmedCode))
         } else {
-            Button("Verify & Reset") {
+            Button(label) {
                 submitReset()
             }
             .buttonStyle(.glassProminent)
