@@ -17,7 +17,7 @@ public enum WorkspacePathPolicy {
         ".ssh",
         ".gnupg",
         ".aws",
-        "com.apple.TCC",
+        "com.apple.tcc",
     ]
 
     public static func selectRoot(requestedRoot: String?, target: AllowlistTarget) throws -> String {
@@ -55,16 +55,17 @@ public enum WorkspacePathPolicy {
         }
         for idx in 0..<components.count {
             let comp = components[idx]
+            let lowered = comp.lowercased()
             if comp.isEmpty || comp == "." {
                 throw CapabilityError(code: .invalidRequest, detailCode: "invalid_relative_path")
             }
             if comp == ".." {
                 throw CapabilityError(code: .policyDenied, detailCode: "path_traversal_forbidden")
             }
-            if deniedSensitiveSegments.contains(comp) {
+            if deniedSensitiveSegments.contains(lowered) {
                 throw CapabilityError(code: .policyDenied, detailCode: "sensitive_path_forbidden")
             }
-            if comp == "Library", idx + 1 < components.count, components[idx + 1] == "Keychains" {
+            if lowered == "library", idx + 1 < components.count, components[idx + 1].lowercased() == "keychains" {
                 throw CapabilityError(code: .policyDenied, detailCode: "sensitive_path_forbidden")
             }
         }

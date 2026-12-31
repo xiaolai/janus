@@ -121,6 +121,57 @@ final class JanusLauncherTests: XCTestCase {
         XCTAssertLessThan(elapsedMs, 2_500, "sleep 5 should have been reaped well before 5s")
     }
 
+    func testGroupWritableExecutableAndParentDirRefused() throws {
+        let dir = try makeTempDir()
+        defer {
+            chmod(dir.path, 0o700)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let binDir = dir.appendingPathComponent("bin")
+        try FileManager.default.createDirectory(
+            at: binDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        chmod(binDir.path, 0o700)
+
+        let binURL = binDir.appendingPathComponent("true-copy")
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: binURL)
+        XCTAssertEqual(chmod(binURL.path, 0o755), 0)
+        let copySHA = try LauncherEngine.sha256HexOfFile(at: binURL.path)
+
+        let cfg = LauncherAllowlist(entries: [
+            LauncherAllowlistEntry(id: "copy-bin", executablePath: binURL.path, expectedSHA256: copySHA),
+        ])
+        let allowlistFile = dir.appendingPathComponent("perm.json")
+        try JSONEncoder().encode(cfg).write(to: allowlistFile)
+        XCTAssertEqual(chmod(allowlistFile.path, 0o600), 0)
+
+        let engine = LauncherEngine()
+
+        // 1. Group-writable executable refused fail-closed
+        XCTAssertEqual(chmod(binURL.path, 0o775), 0)
+        let badBin = engine.run(allowlistPath: allowlistFile.path, entryID: "copy-bin")
+        XCTAssertFalse(badBin.ok)
+        XCTAssertEqual(badBin.errorCode, LauncherErrorCode.policyDenied.rawValue)
+        XCTAssertEqual(badBin.detailCode, "unsafe_executable_permissions")
+
+        // 2. Safe executable inside group-writable parent directory refused fail-closed
+        XCTAssertEqual(chmod(binURL.path, 0o755), 0)
+        XCTAssertEqual(chmod(binDir.path, 0o775), 0)
+        let badParent = engine.run(allowlistPath: allowlistFile.path, entryID: "copy-bin")
+        XCTAssertFalse(badParent.ok)
+        XCTAssertEqual(badParent.errorCode, LauncherErrorCode.policyDenied.rawValue)
+        XCTAssertEqual(badParent.detailCode, "unsafe_parent_directory")
+
+        // 3. Restoring 0700 parent + 0755 executable succeeds cleanly
+        XCTAssertEqual(chmod(binDir.path, 0o700), 0)
+        let okRes = engine.run(allowlistPath: allowlistFile.path, entryID: "copy-bin")
+        XCTAssertTrue(okRes.ok)
+        XCTAssertEqual(okRes.exitCode, 0)
+    }
+
     private func makeTempDir() throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("jl-\(UUID().uuidString.prefix(8))")

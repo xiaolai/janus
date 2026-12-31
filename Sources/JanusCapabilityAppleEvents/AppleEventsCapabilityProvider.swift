@@ -84,6 +84,8 @@ public struct SystemAppleEventsPermissionChecker: AppleEventsPermissionChecker {
             return CapabilityPreflight(state: .granted, service: "Automation")
         case OSStatus(errAEEventNotPermitted), OSStatus(errAEEventWouldRequireUserConsent):
             return CapabilityPreflight(state: .required, service: "Automation", detailCode: "automation_not_permitted")
+        case OSStatus(procNotFound):
+            return CapabilityPreflight(state: .unknown, service: "Automation", detailCode: "proc_not_found")
         default:
             return CapabilityPreflight(state: .unknown, service: "Automation", detailCode: "ae_status_\(status)")
         }
@@ -135,6 +137,16 @@ public struct OSAKitAppleEventsExecutor: AppleEventsExecutor {
                     code: .permissionRequired,
                     service: "Automation",
                     detailCode: "automation_not_permitted"
+                )
+            }
+            if errNum == Int(procNotFound) {
+                if query == .runningState {
+                    return "false"
+                }
+                throw CapabilityError(
+                    code: .targetUnavailable,
+                    service: "Automation",
+                    detailCode: "proc_not_found"
                 )
             }
             throw CapabilityError(
@@ -238,6 +250,14 @@ public final class AppleEventsLRUCache: @unchecked Sendable {
             order.append(key)
         }
     }
+
+    public func remove(targetID: String, queryID: AppleEventsQueryID) {
+        let key = CacheKey(targetID: targetID, queryID: queryID)
+        lock.withLock {
+            entries.removeValue(forKey: key)
+            order.removeAll { $0 == key }
+        }
+    }
 }
 
 /// Scoped read-only `apple_events.query` capability provider (`JAN-C02`).
@@ -307,6 +327,22 @@ public final class AppleEventsCapabilityProvider: CapabilityProvider {
                 detailCode: pre.detailCode ?? "automation_picker_stalled"
             )
         case .unknown:
+            if Self.isProcNotFound(pre) {
+                if queryID == .runningState {
+                    cache.remove(targetID: target.id, queryID: queryID)
+                    return CapabilityExecutionResult(payload: .appleEventsQuery(AppleEventsQueryResult(
+                        targetId: target.id,
+                        queryId: queryID.rawValue,
+                        value: "false",
+                        cached: false
+                    )))
+                }
+                throw CapabilityError(
+                    code: .targetUnavailable,
+                    service: "Automation",
+                    detailCode: "proc_not_found"
+                )
+            }
             throw CapabilityError(
                 code: .permissionUnknown,
                 service: "Automation",
@@ -350,5 +386,9 @@ public final class AppleEventsCapabilityProvider: CapabilityProvider {
             value: value,
             cached: false
         )))
+    }
+
+    private static func isProcNotFound(_ preflight: CapabilityPreflight) -> Bool {
+        preflight.detailCode == "proc_not_found" || preflight.detailCode == "ae_status_\(procNotFound)"
     }
 }

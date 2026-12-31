@@ -238,6 +238,46 @@ final class WorkspaceCapabilityTests: XCTestCase {
         }
     }
 
+    func testCaseInsensitiveAPFSDenylist() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let target = AllowlistTarget(
+            id: "ws-case",
+            bundleIdentifier: "com.example.Workspace",
+            allowedOperations: [JanusOperation.workspaceRead],
+            workspaceRoots: [root.path]
+        )
+        let reader = WorkspaceReadCapabilityProvider()
+
+        for sensitive in [".SSH/id_ed25519", ".GnuPG/secring.gpg", ".AWS/credentials", "library/keychains/login.keychain-db", "a/COM.APPLE.TCC/TCC.db"] {
+            XCTAssertThrowsError(try reader.execute(
+                request: JanusRequest(operation: JanusOperation.workspaceRead, params: ["target": target.id, "path": sensitive]),
+                target: target,
+                deadline: .now() + .seconds(2)
+            ), "Expected POLICY_DENIED for \(sensitive)") { err in
+                XCTAssertEqual((err as? CapabilityError)?.error.code, .policyDenied)
+                XCTAssertEqual((err as? CapabilityError)?.error.detailCode, "sensitive_path_forbidden")
+            }
+        }
+
+        for upperRoot in ["/SYSTEM/Library", "/LIBRARY/Preferences", "/ETC/hosts", "/VAR", "/PRIVATE/VAR", "/tmp/.SSH", "/tmp/library/keychains"] {
+            XCTAssertFalse(AllowlistLoader.isAllowedWorkspaceRoot(upperRoot), "Expected denied root: \(upperRoot)")
+            let cfg = AllowlistConfig(
+                policyVersion: "v2",
+                targets: [AllowlistTarget(
+                    id: "ws-upper",
+                    bundleIdentifier: "com.example.Workspace",
+                    allowedOperations: [JanusOperation.workspaceRead],
+                    workspaceRoots: [upperRoot]
+                )]
+            )
+            XCTAssertThrowsError(try AllowlistLoader.validate(cfg)) { err in
+                XCTAssertEqual(err as? AllowlistLoadError, .invalidField(name: "target.workspaceRoots", value: "denied_root"))
+            }
+        }
+    }
+
     private func makeTempDir() throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("jw-\(UUID().uuidString.prefix(8))")

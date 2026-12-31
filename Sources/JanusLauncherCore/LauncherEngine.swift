@@ -289,6 +289,10 @@ public final class LauncherEngine: @unchecked Sendable {
             throw LauncherAllowlistLoadError.notRegularFile
         }
 
+        return try sha256Hex(ofFD: fd)
+    }
+
+    private static func sha256Hex(ofFD fd: Int32) throws -> String {
         var hasher = SHA256()
         var buffer = [UInt8](repeating: 0, count: 65_536)
         while true {
@@ -370,9 +374,57 @@ public final class LauncherEngine: @unchecked Sendable {
             }
         }
 
+        // Verify parent directory ownership & non-writable mode (no symlinks, root or current UID, no group/world write).
+        let parentPath = (entry.executablePath as NSString).deletingLastPathComponent
+        let currentUID = getuid()
+        var initialDirStat = stat()
+        guard !parentPath.isEmpty,
+              lstat(parentPath, &initialDirStat) == 0,
+              (initialDirStat.st_mode & S_IFMT) == S_IFDIR,
+              (initialDirStat.st_uid == 0 || initialDirStat.st_uid == currentUID),
+              (initialDirStat.st_mode & 0o022) == 0 else {
+            return .failure(
+                entryId: entry.id,
+                durationMs: elapsedMs(since: startNs),
+                code: .policyDenied,
+                detailCode: "unsafe_parent_directory"
+            )
+        }
+
+        // Open executable ONCE with O_NOFOLLOW, verify ownership/mode on the fd, and hash directly from that fd.
+        let binFD = open(entry.executablePath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard binFD >= 0 else {
+            return .failure(
+                entryId: entry.id,
+                durationMs: elapsedMs(since: startNs),
+                code: .policyDenied,
+                detailCode: errno == ELOOP ? "symlink_forbidden" : "binary_unreadable"
+            )
+        }
+        defer { close(binFD) }
+
+        var binStat = stat()
+        guard fstat(binFD, &binStat) == 0, (binStat.st_mode & S_IFMT) == S_IFREG else {
+            return .failure(
+                entryId: entry.id,
+                durationMs: elapsedMs(since: startNs),
+                code: .policyDenied,
+                detailCode: "binary_not_regular_file"
+            )
+        }
+        guard (binStat.st_uid == 0 || binStat.st_uid == currentUID),
+              (binStat.st_mode & 0o022) == 0 else {
+            return .failure(
+                entryId: entry.id,
+                durationMs: elapsedMs(since: startNs),
+                code: .policyDenied,
+                detailCode: "unsafe_executable_permissions"
+            )
+        }
+
         let actualSHA: String
         do {
-            actualSHA = try Self.sha256HexOfFile(at: entry.executablePath)
+            actualSHA = try Self.sha256Hex(ofFD: binFD)
         } catch {
             return .failure(
                 entryId: entry.id,
@@ -431,6 +483,39 @@ public final class LauncherEngine: @unchecked Sendable {
         _ = posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
         _ = posix_spawn_file_actions_addopen(&fileActions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0)
         _ = posix_spawn_file_actions_addopen(&fileActions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)
+
+        // Re-lstat parent directory and executable immediately before posix_spawn to defeat swap races.
+        var finalDirStat = stat()
+        guard lstat(parentPath, &finalDirStat) == 0,
+              (finalDirStat.st_mode & S_IFMT) == S_IFDIR,
+              finalDirStat.st_dev == initialDirStat.st_dev,
+              finalDirStat.st_ino == initialDirStat.st_ino,
+              (finalDirStat.st_uid == 0 || finalDirStat.st_uid == currentUID),
+              (finalDirStat.st_mode & 0o022) == 0 else {
+            return .failure(
+                entryId: entry.id,
+                durationMs: elapsedMs(since: startNs),
+                binarySHA256: actualSHA,
+                code: .policyDenied,
+                detailCode: "parent_directory_swapped"
+            )
+        }
+
+        var finalBinStat = stat()
+        guard lstat(entry.executablePath, &finalBinStat) == 0,
+              (finalBinStat.st_mode & S_IFMT) == S_IFREG,
+              finalBinStat.st_dev == binStat.st_dev,
+              finalBinStat.st_ino == binStat.st_ino,
+              (finalBinStat.st_uid == 0 || finalBinStat.st_uid == currentUID),
+              (finalBinStat.st_mode & 0o022) == 0 else {
+            return .failure(
+                entryId: entry.id,
+                durationMs: elapsedMs(since: startNs),
+                binarySHA256: actualSHA,
+                code: .policyDenied,
+                detailCode: "binary_swapped"
+            )
+        }
 
         var pid: pid_t = 0
         let spawnRC = cArgv.withUnsafeMutableBufferPointer { argvBuf in

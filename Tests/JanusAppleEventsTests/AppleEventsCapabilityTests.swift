@@ -15,10 +15,20 @@ private final class FakeClock: @unchecked Sendable {
 private final class MockAEPermissionChecker: AppleEventsPermissionChecker, @unchecked Sendable {
     private let lock = NSLock()
     var state: TCCState = .granted
-    func setState(_ newState: TCCState) { lock.withLock { state = newState } }
+    var detailCode: String?
+    func setState(_ newState: TCCState, detailCode: String? = nil) {
+        lock.withLock {
+            state = newState
+            self.detailCode = detailCode
+        }
+    }
     func checkPermission(bundleIdentifier: String?) -> CapabilityPreflight {
-        let s = lock.withLock { state }
-        return CapabilityPreflight(state: s, service: "Automation", detailCode: s == .granted ? nil : "automation_not_permitted")
+        let (s, d) = lock.withLock { (state, detailCode) }
+        return CapabilityPreflight(
+            state: s,
+            service: "Automation",
+            detailCode: d ?? (s == .granted ? nil : "automation_not_permitted")
+        )
     }
 }
 
@@ -162,6 +172,41 @@ final class AppleEventsCapabilityTests: XCTestCase {
             let capErr = err as? CapabilityError
             XCTAssertEqual(capErr?.error.code, .deadlineExceeded)
             XCTAssertEqual(capErr?.isHangFailure, true)
+        }
+    }
+
+    func testStoppedAppProcNotFoundHandling() throws {
+        let perms = MockAEPermissionChecker()
+        perms.setState(.unknown, detailCode: "proc_not_found")
+        let exec = MockAEExecutor()
+        let cache = AppleEventsLRUCache(maxEntries: 8, ttlSeconds: 60.0)
+        // Seed a stale "true" value to prove stopped-app handling does not serve stale cache.
+        cache.set(targetID: target.id, queryID: .runningState, value: "true")
+        let provider = AppleEventsCapabilityProvider(executor: exec, permissionChecker: perms, cache: cache)
+
+        let runningReq = JanusRequest(
+            operation: JanusOperation.appleEventsQuery,
+            params: ["target": target.id, "queryId": AppleEventsQueryID.runningState.rawValue]
+        )
+        let runningRes = try provider.execute(request: runningReq, target: target, deadline: .now() + .seconds(2))
+        if case .appleEventsQuery(let res) = runningRes.payload {
+            XCTAssertEqual(res.value, "false")
+            XCTAssertFalse(res.cached)
+        } else {
+            XCTFail("Expected appleEventsQuery payload")
+        }
+        XCTAssertEqual(exec.callCount, 0)
+
+        for query in [AppleEventsQueryID.frontmostWindowCount, AppleEventsQueryID.documentCount] {
+            let req = JanusRequest(
+                operation: JanusOperation.appleEventsQuery,
+                params: ["target": target.id, "queryId": query.rawValue]
+            )
+            XCTAssertThrowsError(try provider.execute(request: req, target: target, deadline: .now() + .seconds(2))) { err in
+                let capErr = err as? CapabilityError
+                XCTAssertEqual(capErr?.error.code, .targetUnavailable)
+                XCTAssertEqual(capErr?.error.detailCode, "proc_not_found")
+            }
         }
     }
 }

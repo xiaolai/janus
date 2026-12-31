@@ -250,8 +250,8 @@ public enum AllowlistLoader {
 
     private static let deniedWorkspaceExactRoots: Set<String> = [
         "/",
-        "/System",
-        "/Library",
+        "/system",
+        "/library",
         "/usr",
         "/bin",
         "/sbin",
@@ -260,29 +260,30 @@ public enum AllowlistLoader {
         "/var",
         "/private/var",
         "/dev",
-        "/Volumes",
+        "/volumes",
     ]
 
     private static let deniedWorkspacePrefixes: [String] = [
-        "/System/",
-        "/Library/",
+        "/system/",
+        "/library/",
         "/usr/",
         "/bin/",
         "/sbin/",
         "/etc/",
         "/private/etc/",
         "/dev/",
-        "/Volumes/",
+        "/volumes/",
     ]
 
     private static let deniedSensitiveSegments: Set<String> = [
         ".ssh",
         ".gnupg",
         ".aws",
-        "com.apple.TCC",
+        "com.apple.tcc",
     ]
 
     /// Rejects non-absolute paths, traversal, NUL/control chars, OS system roots, and credential directories.
+    /// Compares case-insensitively to match macOS APFS semantics.
     /// Permits real temp paths such as `/var/folders/...` and `/private/var/folders/...` while rejecting `/var` and `/private/var`.
     public static func isAllowedWorkspaceRoot(_ rawPath: String) -> Bool {
         guard !rawPath.isEmpty,
@@ -295,15 +296,16 @@ public enum AllowlistLoader {
         while normalized.count > 1 && normalized.hasSuffix("/") {
             normalized.removeLast()
         }
-        if deniedWorkspaceExactRoots.contains(normalized) {
+        let lowered = normalized.lowercased()
+        if deniedWorkspaceExactRoots.contains(lowered) {
             return false
         }
         for prefix in deniedWorkspacePrefixes {
-            if normalized.hasPrefix(prefix) {
+            if lowered.hasPrefix(prefix) {
                 return false
             }
         }
-        let segments = normalized.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        let segments = lowered.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         if segments.contains("..") || segments.contains(".") {
             return false
         }
@@ -312,7 +314,7 @@ public enum AllowlistLoader {
             if deniedSensitiveSegments.contains(seg) {
                 return false
             }
-            if seg == "Library", idx + 1 < segments.count, segments[idx + 1] == "Keychains" {
+            if seg == "library", idx + 1 < segments.count, segments[idx + 1] == "keychains" {
                 return false
             }
         }
