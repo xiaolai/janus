@@ -57,7 +57,10 @@ for req in "${HOST_BIN}" "${CLI_BIN}" "${MCP_BIN}"; do
   fi
 done
 
-TMP_ROOT="$(mktemp -d /private/tmp/janus-acc.XXXXXX)"
+ACC_BASE="${HOME}/Library/Application Support/Janus"
+mkdir -p "${ACC_BASE}"
+chmod 700 "${ACC_BASE}"
+TMP_ROOT="$(mktemp -d "${ACC_BASE}/acc.XXXXXX")"
 chmod 700 "${TMP_ROOT}"
 SOCK_PATH="${TMP_ROOT}/janus.sock"
 if [[ ${#SOCK_PATH} -ge 104 ]]; then
