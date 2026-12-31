@@ -321,6 +321,14 @@ private enum JanusMCPServer {
                 "deltaX", "deltaY",
                 "keyCode", "key", "modifiers", "text",
             ]
+        case JanusOperation.tccInspect, JanusOperation.tccOrphans, JanusOperation.elevationStatus:
+            return ["timeoutMs"]
+        case JanusOperation.tccReset:
+            return ["timeoutMs", "service", "bundleId", "leaseId", "totp"]
+        case JanusOperation.elevationGrant:
+            return ["timeoutMs", "scope", "durationSeconds", "totp"]
+        case JanusOperation.elevationRevoke:
+            return ["timeoutMs", "leaseId"]
         default:
             return []
         }
@@ -359,6 +367,12 @@ private enum JanusMCPServer {
                 CapabilityDescriptor(name: JanusOperation.workspaceList, requiredService: nil, readOnly: true, maxDeadlineMs: JanusProtocolConstants.maxDeadlineMs),
                 CapabilityDescriptor(name: JanusOperation.workspaceStat, requiredService: nil, readOnly: true, maxDeadlineMs: JanusProtocolConstants.maxDeadlineMs),
                 CapabilityDescriptor(name: JanusOperation.inputSend, requiredService: "PostEvent", readOnly: false, maxDeadlineMs: 2_000),
+                CapabilityDescriptor(name: JanusOperation.tccInspect, requiredService: "FullDiskAccess", readOnly: true, maxDeadlineMs: JanusProtocolConstants.maxDeadlineMs),
+                CapabilityDescriptor(name: JanusOperation.tccOrphans, requiredService: "FullDiskAccess", readOnly: true, maxDeadlineMs: JanusProtocolConstants.maxDeadlineMs),
+                CapabilityDescriptor(name: JanusOperation.tccReset, requiredService: nil, readOnly: false, maxDeadlineMs: JanusProtocolConstants.maxDeadlineMs),
+                CapabilityDescriptor(name: JanusOperation.elevationGrant, requiredService: nil, readOnly: false, maxDeadlineMs: JanusProtocolConstants.maxDeadlineMs),
+                CapabilityDescriptor(name: JanusOperation.elevationStatus, requiredService: nil, readOnly: true, maxDeadlineMs: JanusProtocolConstants.maxDeadlineMs),
+                CapabilityDescriptor(name: JanusOperation.elevationRevoke, requiredService: nil, readOnly: false, maxDeadlineMs: JanusProtocolConstants.maxDeadlineMs),
             ]
         }
 
@@ -380,17 +394,21 @@ private enum JanusMCPServer {
         ]
 
         for desc in capDescriptors {
+            let isHostScoped = JanusOperation.hostScopedOperations.contains(desc.name)
             var props: [String: Any] = [
-                "target": [
-                    "type": "string",
-                    "description": "Allowlisted target ID (call 'health' to inspect available targetIds).",
-                ],
                 "timeoutMs": [
                     "type": "integer",
                     "description": "Bounded request deadline in ms (1..\(desc.maxDeadlineMs)).",
                 ],
             ]
-            var required: [String] = ["target"]
+            var required: [String] = []
+            if !isHostScoped {
+                props["target"] = [
+                    "type": "string",
+                    "description": "Allowlisted target ID (call 'health' to inspect available targetIds).",
+                ]
+                required.append("target")
+            }
             switch desc.name {
             case JanusOperation.axTree:
                 props["maxDepth"] = ["type": "integer", "description": "Maximum tree depth (1..8)."]
@@ -445,13 +463,36 @@ private enum JanusMCPServer {
                 props["modifiers"] = ["type": "string", "description": "Comma-separated modifiers (command,shift,option,control)."]
                 props["text"] = ["type": "string", "description": "Text string (<= 256 scalars, no control chars)."]
                 required.append("action")
+            case JanusOperation.tccReset:
+                props["service"] = ["type": "string", "description": "Allowlisted kTCCService* identifier (e.g. kTCCServiceAccessibility)."]
+                props["bundleId"] = ["type": "string", "description": "Single-target bundle identifier (e.g. com.example.App) or path-only client."]
+                props["leaseId"] = ["type": "string", "description": "Optional active elevation lease ID (obtained from elevation.grant)."]
+                props["totp"] = ["type": "string", "description": "Optional 6-digit RFC 6238 TOTP step-up code (prefer leaseId when an elevation lease is active)."]
+                required.append(contentsOf: ["service", "bundleId"])
+            case JanusOperation.elevationGrant:
+                props["scope"] = [
+                    "type": "string",
+                    "description": "Elevation scope (defaults to tcc.reset).",
+                    "enum": ["tcc.reset"],
+                ]
+                props["durationSeconds"] = ["type": "integer", "description": "Lease duration in seconds (60..900, default 300)."]
+                props["totp"] = ["type": "string", "description": "6-digit RFC 6238 TOTP step-up code."]
+                required.append("totp")
+            case JanusOperation.elevationRevoke:
+                props["leaseId"] = ["type": "string", "description": "Optional elevation lease ID to revoke (omit to revoke all active leases)."]
             default:
                 break
             }
             let modeLabel = desc.readOnly ? "Read-only" : "Scoped"
+            let description: String
+            if isHostScoped {
+                description = "\(modeLabel) host-scoped Janus capability '\(desc.name)' (requires \(desc.requiredService ?? "none"))."
+            } else {
+                description = "\(modeLabel) Janus capability '\(desc.name)' (requires \(desc.requiredService ?? "none")). Discover targets via 'health' (targetIds)."
+            }
             tools.append(toolDefinition(
                 name: desc.name,
-                description: "\(modeLabel) Janus capability '\(desc.name)' (requires \(desc.requiredService ?? "none")). Discover targets via 'health' (targetIds).",
+                description: description,
                 properties: props,
                 required: required,
                 hostOnline: hostOnline
@@ -517,7 +558,7 @@ private enum JanusMCPServer {
             }
             reqParams["target"] = target
         }
-        for intKey in ["maxDepth", "maxNodes", "keyCode", "deltaX", "deltaY"] {
+        for intKey in ["maxDepth", "maxNodes", "keyCode", "deltaX", "deltaY", "durationSeconds"] {
             if let rawVal = args[intKey] {
                 guard let parsedInt = parseStrictInt(rawVal) else {
                     writeRPCError(id: id, code: -32602, message: "Invalid argument: \(intKey)")
@@ -526,7 +567,7 @@ private enum JanusMCPServer {
                 reqParams[intKey] = String(parsedInt)
             }
         }
-        for stringKey in ["expectedGeneration", "queryId", "path", "root", "contentBase64", "action", "button", "key", "modifiers", "text"] {
+        for stringKey in ["expectedGeneration", "queryId", "path", "root", "contentBase64", "action", "button", "key", "modifiers", "text", "service", "bundleId", "leaseId", "scope"] {
             if let rawVal = args[stringKey] {
                 guard !isBoolean(rawVal), let strVal = rawVal as? String else {
                     writeRPCError(id: id, code: -32602, message: "Invalid argument: \(stringKey)")
@@ -534,6 +575,18 @@ private enum JanusMCPServer {
                 }
                 reqParams[stringKey] = strVal
             }
+        }
+        if let rawTOTP = args["totp"] {
+            guard !isBoolean(rawTOTP), let totpStr = rawTOTP as? String else {
+                writeRPCError(id: id, code: -32602, message: "Invalid argument: totp")
+                return
+            }
+            let trimmedTOTP = totpStr.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedTOTP.isEmpty else {
+                writeRPCError(id: id, code: -32602, message: "Invalid argument: totp")
+                return
+            }
+            reqParams["totp"] = trimmedTOTP
         }
         for numKey in ["x", "y"] {
             if let rawVal = args[numKey] {
@@ -543,6 +596,29 @@ private enum JanusMCPServer {
                 }
                 reqParams[numKey] = numStr
             }
+        }
+
+        switch toolName {
+        case JanusOperation.tccReset:
+            guard let service = reqParams["service"], !service.isEmpty else {
+                writeRPCError(id: id, code: -32602, message: "Missing required argument: service")
+                return
+            }
+            guard let bundleId = reqParams["bundleId"], !bundleId.isEmpty else {
+                writeRPCError(id: id, code: -32602, message: "Missing required argument: bundleId")
+                return
+            }
+            if reqParams["leaseId"] != nil && reqParams["totp"] != nil {
+                writeRPCError(id: id, code: -32602, message: "Specify either leaseId or totp, not both")
+                return
+            }
+        case JanusOperation.elevationGrant:
+            guard let totp = reqParams["totp"], !totp.isEmpty else {
+                writeRPCError(id: id, code: -32602, message: "Missing required argument: totp")
+                return
+            }
+        default:
+            break
         }
 
         let requestedTimeout: Int
