@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.lixiaolai.janus.launcher</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/janus-launcher</string>
+		<string>run</string>
+		<string>--launchd-mode</string>
+		<string>--allowlist</string>
+		<string>&lt;ALLOWLIST_PATH&gt;</string>
+		<string>--entry</string>
+		<string>&lt;ENTRY_ID&gt;</string>
+	</array>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<!-- Octal 0o077 == Decimal 63 -->
+	<key>Umask</key>
+	<integer>63</integer>
+</dict>
+</plist>

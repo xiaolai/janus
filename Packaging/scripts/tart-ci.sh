@@ -184,11 +184,13 @@ copy_bin() {
 }
 copy_bin "janus"
 copy_bin "janus-mcp"
+copy_bin "janus-launcher"
 
 HOST_APP="${WORK_DIR}/JanusHost.app"
 HOST_BIN="${HOST_APP}/Contents/MacOS/JanusHostApp"
 CLI_BIN="${WORK_DIR}/bin/janus"
 MCP_BIN="${WORK_DIR}/bin/janus-mcp"
+LAUNCHER_BIN="${WORK_DIR}/bin/janus-launcher"
 
 KEYCHAIN_STATE="unknown"
 if security show-keychain-info "${HOME}/Library/Keychains/login.keychain-db" >/dev/null 2>&1; then
@@ -215,6 +217,88 @@ AGENT_STATUS_RAW="$("${HOST_BIN}" --agent-status 2>/dev/null || echo '{}')"
 OS_VERSION="$(sw_vers -productVersion 2>/dev/null || echo unknown)"
 OS_BUILD="$(sw_vers -buildVersion 2>/dev/null || echo unknown)"
 
+SM_LIFECYCLE_JSON="$(python3 - "${HOST_BIN}" <<'PY'
+import json, subprocess, sys
+host_bin = sys.argv[1]
+def run_flag(flag):
+    try:
+        p = subprocess.run([host_bin, flag], capture_output=True, text=True, timeout=10.0)
+        obj = json.loads(p.stdout.strip()) if p.stdout.strip() else {}
+        status = obj.get("status")
+        valid = (p.returncode < 128) and isinstance(status, str) and bool(status)
+        return p.returncode, status if isinstance(status, str) else None, valid
+    except Exception:
+        return None, None, False
+reg_rc, reg_st, reg_ok = run_flag("--register-agent")
+st_rc, st_st, st_ok = run_flag("--agent-status")
+unreg_rc, unreg_st, unreg_ok = run_flag("--unregister-agent")
+print(json.dumps({
+    "ok": bool(reg_ok and st_ok and unreg_ok),
+    "register_rc": reg_rc,
+    "register_status": reg_st,
+    "status_after_register_rc": st_rc,
+    "status_after_register": st_st,
+    "unregister_rc": unreg_rc,
+    "unregister_status": unreg_st,
+}))
+PY
+)"
+
+LAUNCHER_JSON="$(python3 - "${LAUNCHER_BIN}" "${WORK_DIR}" <<'PY'
+import hashlib, json, os, subprocess, sys
+launcher_bin, work_dir = sys.argv[1:3]
+res = {
+    "ok": False,
+    "spawn_true_ok": False,
+    "spawn_exit_code": None,
+    "sha_mismatch_denied_ok": False,
+    "sha_mismatch_error_code": None,
+    "launchd_mode_rejected_ok": False,
+    "launchd_mode_error_code": None,
+}
+try:
+    if not os.path.isfile(launcher_bin) or not os.access(launcher_bin, os.X_OK):
+        print(json.dumps(res))
+        sys.exit(0)
+    with open("/usr/bin/true", "rb") as fh:
+        true_sha = hashlib.sha256(fh.read()).hexdigest()
+    allowlist_path = os.path.join(work_dir, "launcher-allowlist.json")
+    cfg = {
+        "version": 1,
+        "entries": [
+            {"id": "true_ok", "executablePath": "/usr/bin/true", "expectedSHA256": true_sha},
+            {"id": "true_bad_sha", "executablePath": "/usr/bin/true", "expectedSHA256": "0" * 64},
+        ],
+    }
+    fd = os.open(allowlist_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, json.dumps(cfg).encode("utf-8"))
+    finally:
+        os.close(fd)
+
+    p_ok = subprocess.run([launcher_bin, "run", "--allowlist", allowlist_path, "--entry", "true_ok"], capture_output=True, text=True, timeout=10.0)
+    obj_ok = json.loads(p_ok.stdout.strip()) if p_ok.stdout.strip() else {}
+    res["spawn_exit_code"] = obj_ok.get("exitCode")
+    res["spawn_true_ok"] = (p_ok.returncode == 0 and obj_ok.get("ok") is True and obj_ok.get("exitCode") == 0 and obj_ok.get("timedOut") is False)
+
+    p_sha = subprocess.run([launcher_bin, "run", "--allowlist", allowlist_path, "--entry", "true_bad_sha"], capture_output=True, text=True, timeout=10.0)
+    obj_sha = json.loads(p_sha.stdout.strip()) if p_sha.stdout.strip() else {}
+    res["sha_mismatch_error_code"] = obj_sha.get("errorCode")
+    res["sha_mismatch_denied_ok"] = (p_sha.returncode == 10 and obj_sha.get("ok") is False and obj_sha.get("errorCode") == "POLICY_DENIED" and obj_sha.get("detailCode") == "binary_sha_mismatch")
+
+    p_ld = subprocess.run([launcher_bin, "run", "--allowlist", allowlist_path, "--entry", "true_ok", "--launchd-mode"], capture_output=True, text=True, timeout=10.0)
+    obj_ld = json.loads(p_ld.stdout.strip()) if p_ld.stdout.strip() else {}
+    res["launchd_mode_error_code"] = obj_ld.get("errorCode")
+    res["launchd_mode_rejected_ok"] = (p_ld.returncode == 77 and obj_ld.get("ok") is False and obj_ld.get("errorCode") == "INVALID_PARENT_ATTRIBUTION" and obj_ld.get("detailCode") == "parent_not_launchd")
+
+    res["ok"] = bool(res["spawn_true_ok"] and res["sha_mismatch_denied_ok"] and res["launchd_mode_rejected_ok"])
+except Exception:
+    pass
+print(json.dumps(res))
+PY
+)"
+
 AQUA_OK=0
 if launchctl print "gui/${UID_VAL}" >/dev/null 2>&1; then
   AQUA_OK=1
@@ -230,6 +314,10 @@ TCC_LOG_RC=""
 TCC_LOG_TIMED_OUT="false"
 AUTHREQ_PROMPTS=""
 BTM_JSON='{"lines":null,"rc":null,"timed_out":false,"janus_present":false}'
+ATTRIBUTION_JSON='{"ok":false,"valid_call_ok":false,"invalid_token_denied_ok":false,"attribution_recorded_ok":false,"raw_canary_count_in_audit":null}'
+APPLE_EVENTS_JSON='{"ok":false,"result_code":null,"detail_code":null}'
+WORKSPACE_JSON='{"ok":false,"round_trip_match":false,"symlink_denied_ok":false,"symlink_detail_code":null}'
+SYNTHETIC_INPUT_JSON='{"ok":false,"hv_vmm_present":null,"result_code":null,"detail_code":null}'
 
 if [[ "${AQUA_OK}" -eq 1 ]]; then
   SOCK_PATH="${WORK_DIR}/c.sock"
@@ -237,24 +325,60 @@ if [[ "${AQUA_OK}" -eq 1 ]]; then
     echo "error: socket path exceeds 103 bytes (${#SOCK_PATH})" >&2
     exit 1
   fi
+  WS_ROOT="${WORK_DIR}/ws"
+  mkdir -p "${WS_ROOT}"
+  chmod 700 "${WS_ROOT}"
+  OUTSIDE_FILE="${WORK_DIR}/outside.txt"
+  printf 'janus-outside-sentinel' > "${OUTSIDE_FILE}"
+  chmod 600 "${OUTSIDE_FILE}"
+  ln -s "${OUTSIDE_FILE}" "${WS_ROOT}/escape.txt"
+
+  CANARY_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
   ALLOWLIST_PATH="${WORK_DIR}/allowlist.json"
   AUDIT_LOG="${WORK_DIR}/audit.log"
   PLIST_PATH="${WORK_DIR}/${LABEL}.plist"
 
-  cat > "${ALLOWLIST_PATH}" <<'JSON'
-{
-  "version": 1,
-  "policyVersion": "v1-tart-ci",
-  "targets": [
-    {
-      "id": "test_window",
-      "bundleIdentifier": "com.lixiaolai.janus.test-target",
-      "allowedOperations": ["test_window.title", "ax.tree", "capture"]
-    }
-  ]
+  python3 - "${ALLOWLIST_PATH}" "${WS_ROOT}" "${CANARY_TOKEN}" <<'PY'
+import hashlib, json, os, sys
+allowlist_path, ws_root, canary_token = sys.argv[1:4]
+token_sha = hashlib.sha256(canary_token.encode("utf-8")).hexdigest()
+cfg = {
+    "version": 1,
+    "policyVersion": "v1-tart-ci",
+    "targets": [
+        {
+            "id": "test_window",
+            "bundleIdentifier": "com.lixiaolai.janus.test-target",
+            "allowedOperations": ["test_window.title", "ax.tree", "capture", "input.send"],
+            "allowSyntheticInput": True,
+        },
+        {
+            "id": "finder_ae",
+            "bundleIdentifier": "com.apple.finder",
+            "allowedOperations": ["apple_events.query"],
+        },
+        {
+            "id": "workspace_ci",
+            "bundleIdentifier": "com.lixiaolai.janus.test-target",
+            "allowedOperations": ["workspace.read", "workspace.write"],
+            "workspaceRoots": [ws_root],
+        },
+    ],
+    "attributionTokens": [
+        {
+            "tokenId": "ci-canary",
+            "sha256": token_sha,
+            "label": "tart-ci-canary",
+        }
+    ],
 }
-JSON
-  chmod 600 "${ALLOWLIST_PATH}"
+fd = os.open(allowlist_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+try:
+    os.fchmod(fd, 0o600)
+    os.write(fd, json.dumps(cfg).encode("utf-8"))
+finally:
+    os.close(fd)
+PY
   : > "${AUDIT_LOG}"
   chmod 600 "${AUDIT_LOG}"
 
@@ -310,6 +434,134 @@ PY
     CALL_OUT="$("${CLI_BIN}" call test_window.title --target test_window --socket "${SOCK_PATH}" 2>/dev/null)"
     CALL_RC=$?
     set -e
+
+    ATTRIBUTION_JSON="$(python3 - "${CLI_BIN}" "${SOCK_PATH}" "${AUDIT_LOG}" "${CANARY_TOKEN}" <<'PY'
+import json, os, subprocess, sys
+cli_bin, sock_path, audit_log, canary = sys.argv[1:5]
+bad_token = "invalid-canary-token-0000"
+res = {
+    "ok": False,
+    "valid_call_ok": False,
+    "invalid_token_denied_ok": False,
+    "attribution_recorded_ok": False,
+    "raw_canary_count_in_audit": None,
+}
+try:
+    env_valid = os.environ.copy()
+    env_valid["JANUS_CI_TOKEN"] = canary
+    p1 = subprocess.run([cli_bin, "health", "--socket", sock_path, "--attribution-token-env", "JANUS_CI_TOKEN"], capture_output=True, text=True, timeout=10.0, env=env_valid)
+    o1 = json.loads(p1.stdout.strip()) if p1.stdout.strip() else {}
+    res["valid_call_ok"] = (p1.returncode == 0 and o1.get("ok") is True)
+
+    env_bad = os.environ.copy()
+    env_bad["JANUS_CI_TOKEN"] = bad_token
+    p2 = subprocess.run([cli_bin, "health", "--socket", sock_path, "--attribution-token-env", "JANUS_CI_TOKEN"], capture_output=True, text=True, timeout=10.0, env=env_bad)
+    o2 = json.loads(p2.stdout.strip()) if p2.stdout.strip() else {}
+    err2 = o2.get("error") or {}
+    res["invalid_token_denied_ok"] = (p2.returncode == 10 and o2.get("ok") is False and err2.get("code") == "POLICY_DENIED" and err2.get("detailCode") == "invalid_attribution_token")
+
+    with open(audit_log, "r", encoding="utf-8") as fh:
+        raw_audit = fh.read()
+    raw_count = raw_audit.count(canary) + raw_audit.count(bad_token)
+    res["raw_canary_count_in_audit"] = raw_count
+    records = [json.loads(line) for line in raw_audit.splitlines() if line.strip()]
+    has_attr = any(r.get("attributionId") == "ci-canary" and r.get("resultCode") == "OK" for r in records)
+    has_denied = any(r.get("resultCode") == "POLICY_DENIED" for r in records)
+    res["attribution_recorded_ok"] = bool(has_attr and has_denied)
+    res["ok"] = bool(res["valid_call_ok"] and res["invalid_token_denied_ok"] and res["attribution_recorded_ok"] and raw_count == 0)
+except Exception:
+    pass
+print(json.dumps(res))
+PY
+)"
+    unset CANARY_TOKEN
+
+    APPLE_EVENTS_JSON="$(python3 - "${CLI_BIN}" "${SOCK_PATH}" <<'PY'
+import json, subprocess, sys
+cli_bin, sock_path = sys.argv[1:3]
+res = {"ok": False, "result_code": None, "detail_code": None}
+try:
+    p = subprocess.run([cli_bin, "call", "apple_events.query", "--target", "finder_ae", "--query-id", "running_state", "--socket", sock_path], capture_output=True, text=True, timeout=10.0)
+    obj = json.loads(p.stdout.strip()) if p.stdout.strip() else {}
+    if p.returncode == 0 and obj.get("ok") is True:
+        payload = obj.get("payload") or {}
+        val = payload.get("value") or {}
+        if payload.get("type") == "apple_events_query" and val.get("queryId") == "running_state":
+            res["ok"] = True
+            res["result_code"] = "OK"
+    else:
+        err = obj.get("error") or {}
+        code = err.get("code")
+        res["result_code"] = code
+        res["detail_code"] = err.get("detailCode")
+        if p.returncode == 11 and code == "PERMISSION_REQUIRED":
+            res["ok"] = True
+except Exception:
+    pass
+print(json.dumps(res))
+PY
+)"
+
+    WORKSPACE_JSON="$(python3 - "${CLI_BIN}" "${SOCK_PATH}" "${WS_ROOT}" <<'PY'
+import base64, hashlib, json, subprocess, sys
+cli_bin, sock_path, ws_root = sys.argv[1:4]
+res = {"ok": False, "round_trip_match": False, "symlink_denied_ok": False, "symlink_detail_code": None}
+try:
+    probe = b"janus-phase-c-workspace-roundtrip\n"
+    probe_b64 = base64.b64encode(probe).decode("ascii")
+    probe_sha = hashlib.sha256(probe).hexdigest()
+
+    pw = subprocess.run([cli_bin, "call", "workspace.write", "--target", "workspace_ci", "--root", ws_root, "--path", "probe.txt", "--content-base64", probe_b64, "--socket", sock_path], capture_output=True, text=True, timeout=10.0)
+    ow = json.loads(pw.stdout.strip()) if pw.stdout.strip() else {}
+    wval = (ow.get("payload") or {}).get("value") or {}
+    write_ok = (pw.returncode == 0 and ow.get("ok") is True and wval.get("bytes") == len(probe) and wval.get("sha256") == probe_sha)
+
+    pr = subprocess.run([cli_bin, "call", "workspace.read", "--target", "workspace_ci", "--root", ws_root, "--path", "probe.txt", "--socket", sock_path], capture_output=True, text=True, timeout=10.0)
+    or_obj = json.loads(pr.stdout.strip()) if pr.stdout.strip() else {}
+    rval = (or_obj.get("payload") or {}).get("value") or {}
+    decoded = base64.b64decode(rval.get("contentBase64") or "", validate=True) if rval.get("contentBase64") else b""
+    read_ok = (pr.returncode == 0 and or_obj.get("ok") is True and decoded == probe and rval.get("sha256") == probe_sha)
+    res["round_trip_match"] = bool(write_ok and read_ok)
+
+    ps = subprocess.run([cli_bin, "call", "workspace.read", "--target", "workspace_ci", "--root", ws_root, "--path", "escape.txt", "--socket", sock_path], capture_output=True, text=True, timeout=10.0)
+    os_obj = json.loads(ps.stdout.strip()) if ps.stdout.strip() else {}
+    serr = os_obj.get("error") or {}
+    res["symlink_detail_code"] = serr.get("detailCode")
+    res["symlink_denied_ok"] = (ps.returncode == 10 and os_obj.get("ok") is False and serr.get("code") == "POLICY_DENIED" and serr.get("detailCode") == "symlink_forbidden")
+    res["ok"] = bool(res["round_trip_match"] and res["symlink_denied_ok"])
+except Exception:
+    pass
+print(json.dumps(res))
+PY
+)"
+
+    SYNTHETIC_INPUT_JSON="$(python3 - "${CLI_BIN}" "${SOCK_PATH}" <<'PY'
+import json, subprocess, sys
+cli_bin, sock_path = sys.argv[1:3]
+res = {"ok": False, "hv_vmm_present": None, "result_code": None, "detail_code": None}
+try:
+    hv = subprocess.run(["sysctl", "-n", "kern.hv_vmm_present"], capture_output=True, text=True, timeout=5.0)
+    if hv.returncode == 0 and hv.stdout.strip().isdigit():
+        res["hv_vmm_present"] = int(hv.stdout.strip())
+    p = subprocess.run([cli_bin, "call", "input.send", "--target", "test_window", "--action", "key", "--key-code", "56", "--socket", sock_path], capture_output=True, text=True, timeout=10.0)
+    obj = json.loads(p.stdout.strip()) if p.stdout.strip() else {}
+    if p.returncode == 0 and obj.get("ok") is True:
+        payload = obj.get("payload") or {}
+        if payload.get("type") == "input_send":
+            res["ok"] = True
+            res["result_code"] = "OK"
+    else:
+        err = obj.get("error") or {}
+        code = err.get("code")
+        res["result_code"] = code
+        res["detail_code"] = err.get("detailCode")
+        if p.returncode == 11 and code == "PERMISSION_REQUIRED":
+            res["ok"] = True
+except Exception:
+    pass
+print(json.dumps(res))
+PY
+)"
 
     TCC_JSON="$(python3 - <<'PY'
 import json, subprocess
@@ -389,21 +641,24 @@ try:
         print(json.dumps({"ok": False, "note": "short_header"}))
     else:
         n = struct.unpack(">I", hdr)[0]
-        body = b""
-        while len(body) < n:
-            chunk = s.recv(n - len(body))
-            if not chunk:
-                break
-            body += chunk
-        if len(body) < n:
-            print(json.dumps({"ok": False, "note": "short_body"}))
+        if n <= 0 or n > 1_048_576:
+            print(json.dumps({"ok": False, "note": f"invalid_length:{n}"}))
         else:
-            parsed = json.loads(body.decode("utf-8"))
-            err = (parsed.get("error") or {}).get("code")
-            if err == "PEER_REJECTED":
-                print(json.dumps({"ok": True, "note": "PEER_REJECTED"}))
+            body = b""
+            while len(body) < n:
+                chunk = s.recv(min(65536, n - len(body)))
+                if not chunk:
+                    break
+                body += chunk
+            if len(body) < n:
+                print(json.dumps({"ok": False, "note": "short_body"}))
             else:
-                print(json.dumps({"ok": False, "note": f"unexpected_error:{err}"}))
+                parsed = json.loads(body.decode("utf-8"))
+                err = (parsed.get("error") or {}).get("code")
+                if err == "PEER_REJECTED":
+                    print(json.dumps({"ok": True, "note": "PEER_REJECTED"}))
+                else:
+                    print(json.dumps({"ok": False, "note": f"unexpected_error:{err}"}))
 except Exception as exc:
     print(json.dumps({"ok": False, "note": f"exception:{type(exc).__name__}"}))
 finally:
@@ -446,24 +701,34 @@ python3 - \
   "${AUTHREQ_PROMPTS}" \
   "${TCC_LOG_RC}" \
   "${TCC_LOG_TIMED_OUT}" \
-  "${BTM_JSON}" <<'PY'
+  "${BTM_JSON}" \
+  "${SM_LIFECYCLE_JSON}" \
+  "${ATTRIBUTION_JSON}" \
+  "${APPLE_EVENTS_JSON}" \
+  "${WORKSPACE_JSON}" \
+  "${LAUNCHER_JSON}" \
+  "${SYNTHETIC_INPUT_JSON}" <<'PY'
 import json, sys
 (
     os_ver, os_build, kc, cs_ok, agent_raw, aqua_ok,
-    lc_ok, h_ok, ug_ok, mcp_ok, peer_raw, rb_ok, prompts, tcc_rc, tcc_to, btm_raw
-) = sys.argv[1:17]
-try:
-    agent_obj = json.loads(agent_raw)
-except Exception:
-    agent_obj = {}
-try:
-    peer_obj = json.loads(peer_raw)
-except Exception:
-    peer_obj = {"ok": False, "note": "parse_error"}
-try:
-    btm_obj = json.loads(btm_raw)
-except Exception:
-    btm_obj = {"lines": None, "rc": None, "timed_out": False, "janus_present": False}
+    lc_ok, h_ok, ug_ok, mcp_ok, peer_raw, rb_ok, prompts, tcc_rc, tcc_to, btm_raw,
+    sm_raw, attr_raw, ae_raw, ws_raw, launcher_raw, input_raw
+) = sys.argv[1:23]
+def load_obj(raw, default):
+    try:
+        val = json.loads(raw)
+        return val if isinstance(val, dict) else default
+    except Exception:
+        return default
+agent_obj = load_obj(agent_raw, {})
+peer_obj = load_obj(peer_raw, {"ok": False, "note": "parse_error"})
+btm_obj = load_obj(btm_raw, {"lines": None, "rc": None, "timed_out": False, "janus_present": False})
+sm_obj = load_obj(sm_raw, {"ok": False})
+attr_obj = load_obj(attr_raw, {"ok": False})
+ae_obj = load_obj(ae_raw, {"ok": False})
+ws_obj = load_obj(ws_raw, {"ok": False})
+launcher_obj = load_obj(launcher_raw, {"ok": False})
+input_obj = load_obj(input_raw, {"ok": False})
 tcc_rc_val = int(tcc_rc) if tcc_rc != "" else None
 prompts_val = int(prompts) if prompts != "" else None
 out = {
@@ -473,6 +738,7 @@ out = {
     "codesign_strict_ok": cs_ok == "1",
     "agent_status": agent_obj.get("status"),
     "agent_supported": agent_obj.get("supported"),
+    "sm_service_lifecycle": sm_obj,
     "aqua_session_present": aqua_ok == "1",
     "gui_launchd_checks": "executed" if aqua_ok == "1" else "skipped_no_aqua_session",
     "launchd_running": lc_ok == "1",
@@ -490,6 +756,11 @@ out = {
     "peer_rejected_ok": peer_obj.get("ok") is True,
     "peer_note": peer_obj.get("note"),
     "rollback_host_unavailable_ok": rb_ok == "1",
+    "attribution_token": attr_obj,
+    "apple_events_preflight": ae_obj,
+    "workspace_fs": ws_obj,
+    "janus_launcher": launcher_obj,
+    "synthetic_input": input_obj,
 }
 print(json.dumps(out))
 PY
@@ -550,6 +821,12 @@ else:
         guest.get("mcp_parity_ok"),
         guest.get("peer_rejected_ok"),
         guest.get("rollback_host_unavailable_ok"),
+        (guest.get("sm_service_lifecycle") or {}).get("ok") is True,
+        (guest.get("attribution_token") or {}).get("ok") is True,
+        (guest.get("apple_events_preflight") or {}).get("ok") is True,
+        (guest.get("workspace_fs") or {}).get("ok") is True,
+        (guest.get("janus_launcher") or {}).get("ok") is True,
+        (guest.get("synthetic_input") or {}).get("ok") is True,
     ])
     result_code = "OK" if all_ok else "FAIL"
 

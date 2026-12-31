@@ -54,7 +54,7 @@ fi
 
 echo "Signing mode: ${SIGN_MODE}"
 
-PRODUCTS=(JanusHostApp janus janus-mcp JanusTestTargetApp)
+PRODUCTS=(JanusHostApp janus janus-mcp janus-launcher JanusTestTargetApp)
 for product in "${PRODUCTS[@]}"; do
   echo "Building release product: ${product}"
   swift build -c release --product "${product}"
@@ -116,10 +116,11 @@ with dst.open("wb") as fh:
 PY
 plutil -lint "${EMBEDDED_AGENT_PLIST}" >/dev/null
 
-# Copy thin CLI & MCP adapters
+# Copy thin CLI, MCP & standalone launcher adapters
 cp -f "${BIN_DIR}/janus" "${DIST_DIR}/janus"
 cp -f "${BIN_DIR}/janus-mcp" "${DIST_DIR}/janus-mcp"
-chmod 755 "${DIST_DIR}/janus" "${DIST_DIR}/janus-mcp"
+cp -f "${BIN_DIR}/janus-launcher" "${DIST_DIR}/janus-launcher"
+chmod 755 "${DIST_DIR}/janus" "${DIST_DIR}/janus-mcp" "${DIST_DIR}/janus-launcher"
 
 # Assemble JanusTestTargetApp.app
 TEST_APP="${DIST_DIR}/JanusTestTargetApp.app"
@@ -170,6 +171,9 @@ codesign "${COMMON_SIGN_ARGS[@]}" --identifier "com.lixiaolai.janus.cli" --sign 
 echo "Signing dist/janus-mcp"
 codesign "${COMMON_SIGN_ARGS[@]}" --identifier "com.lixiaolai.janus.mcp" --sign "${SIGN_IDENTITY}" "${DIST_DIR}/janus-mcp" >/dev/null
 
+echo "Signing dist/janus-launcher"
+codesign "${COMMON_SIGN_ARGS[@]}" --identifier "com.lixiaolai.janus.launcher" --sign "${SIGN_IDENTITY}" "${DIST_DIR}/janus-launcher" >/dev/null
+
 echo "Signing dist/JanusTestTargetApp.app"
 codesign "${COMMON_SIGN_ARGS[@]}" --sign "${SIGN_IDENTITY}" "${TEST_APP}" >/dev/null
 
@@ -177,11 +181,12 @@ echo "Verifying signatures"
 codesign --verify --deep --strict "${HOST_APP}"
 codesign --verify --strict "${DIST_DIR}/janus"
 codesign --verify --strict "${DIST_DIR}/janus-mcp"
+codesign --verify --strict "${DIST_DIR}/janus-launcher"
 codesign --verify --deep --strict "${TEST_APP}"
 
 echo "Checking privilege-boundary linkages via otool -L"
 FORBIDDEN_RE='/(AppKit|ApplicationServices|ScreenCaptureKit)\.framework/'
-for bin in "${DIST_DIR}/janus" "${DIST_DIR}/janus-mcp"; do
+for bin in "${DIST_DIR}/janus" "${DIST_DIR}/janus-mcp" "${DIST_DIR}/janus-launcher"; do
   if otool -L "${bin}" | grep -E "${FORBIDDEN_RE}" >/dev/null; then
     echo "error: forbidden UI/TCC framework linked by ${bin}:" >&2
     otool -L "${bin}" | grep -E "${FORBIDDEN_RE}" >&2

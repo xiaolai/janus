@@ -87,16 +87,19 @@ if xml_stripped.startswith("<?xml") or xml_stripped.startswith("<plist"):
                 if node.get("PayloadType") == "com.apple.TCC.configuration-profile-policy":
                     services = node.get("Services")
                     if isinstance(services, dict):
-                        for entries in services.values():
-                            if isinstance(entries, list):
-                                for entry in entries:
-                                    if (
-                                        isinstance(entry, dict)
-                                        and entry.get("Identifier") == "com.lixiaolai.janus.host"
-                                        and entry.get("Allowed") is True
-                                    ):
-                                        pppc_installed = True
-                if node.get("forceBypassScreenCaptureAlert") is True:
+                        entries = services.get("Accessibility")
+                        if isinstance(entries, list):
+                            for entry in entries:
+                                if (
+                                    isinstance(entry, dict)
+                                    and entry.get("Identifier") == "com.lixiaolai.janus.host"
+                                    and entry.get("Allowed") is True
+                                ):
+                                    pppc_installed = True
+                if (
+                    node.get("PayloadType") == "com.apple.applicationaccess"
+                    and node.get("forceBypassScreenCaptureAlert") is True
+                ):
                     sck_bypass_installed = True
                 for val in node.values():
                     walk(val)
