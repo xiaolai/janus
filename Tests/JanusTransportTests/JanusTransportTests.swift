@@ -256,6 +256,22 @@ final class JanusTransportTests: XCTestCase {
         }
     }
 
+    func testAcceptRetryActionClassifiesTransientAndFatalErrors() {
+        XCTAssertEqual(UnixSocketServer.acceptRetryAction(for: EINTR), .retryImmediately)
+        XCTAssertEqual(UnixSocketServer.acceptRetryAction(for: EAGAIN), .retryImmediately)
+        XCTAssertEqual(UnixSocketServer.acceptRetryAction(for: EWOULDBLOCK), .retryImmediately)
+        XCTAssertEqual(UnixSocketServer.acceptRetryAction(for: ECONNABORTED), .retryImmediately)
+
+        XCTAssertEqual(UnixSocketServer.acceptRetryAction(for: EMFILE), .backoffThenRetry)
+        XCTAssertEqual(UnixSocketServer.acceptRetryAction(for: ENFILE), .backoffThenRetry)
+        XCTAssertEqual(UnixSocketServer.acceptRetryAction(for: ENOBUFS), .backoffThenRetry)
+        XCTAssertEqual(UnixSocketServer.acceptRetryAction(for: ENOMEM), .backoffThenRetry)
+
+        XCTAssertEqual(UnixSocketServer.acceptRetryAction(for: EBADF), .stop)
+        XCTAssertEqual(UnixSocketServer.acceptRetryAction(for: EINVAL), .stop)
+        XCTAssertEqual(UnixSocketServer.acceptRetryAction(for: ENOTSOCK), .stop)
+    }
+
     private func makeShortSocketDir(permissions: mode_t) throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("jt-\(UUID().uuidString.prefix(6))")

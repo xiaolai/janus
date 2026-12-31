@@ -206,7 +206,10 @@ public final class CaptureCapabilityProvider: CapabilityProvider, @unchecked Sen
         return data as Data
     }
 
-    private static func mapCaptureError(_ error: Error) -> CapabilityError {
+    /// Maps immediate `ScreenCaptureKit` errors to non-hang structured errors.
+    /// Only deadline/semaphore timeout paths record `isHangFailure: true` so stale
+    /// cached windows or stream errors never falsely trip the circuit breaker.
+    internal static func mapCaptureError(_ error: Error) -> CapabilityError {
         let nsError = error as NSError
         // SCStreamErrorDomain -3801 == userDeclined
         if nsError.domain == SCStreamErrorDomain && nsError.code == -3801 {
@@ -217,10 +220,10 @@ public final class CaptureCapabilityProvider: CapabilityProvider, @unchecked Sen
             )
         }
         return CapabilityError(
-            code: .pickerStalled,
+            code: .targetUnavailable,
             service: "ScreenCapture",
             detailCode: "sck_error_\(nsError.code)",
-            isHangFailure: true
+            isHangFailure: false
         )
     }
 }

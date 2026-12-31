@@ -212,6 +212,25 @@ public final class UnixSocketServer: @unchecked Sendable {
         }
     }
 
+    public enum AcceptRetryAction: Sendable, Equatable {
+        case retryImmediately
+        case backoffThenRetry
+        case stop
+    }
+
+    /// Distinguishes transient `accept()` failures from fatal listening-socket errors
+    /// so `ECONNABORTED` or FD/buffer exhaustion never silently kills the accept loop.
+    public static func acceptRetryAction(for code: Int32) -> AcceptRetryAction {
+        switch code {
+        case EINTR, EAGAIN, EWOULDBLOCK, ECONNABORTED:
+            return .retryImmediately
+        case EMFILE, ENFILE, ENOBUFS, ENOMEM:
+            return .backoffThenRetry
+        default:
+            return .stop
+        }
+    }
+
     private func acceptLoop(listenFD: Int32, wakeReadFD: Int32) {
         while true {
             var pollFDs = [
@@ -232,7 +251,15 @@ public final class UnixSocketServer: @unchecked Sendable {
 
             let clientFD = accept(listenFD, nil, nil)
             if clientFD < 0 {
-                if errno == EINTR || errno == EAGAIN { continue }
+                switch Self.acceptRetryAction(for: errno) {
+                case .retryImmediately:
+                    continue
+                case .backoffThenRetry:
+                    usleep(50_000)
+                    continue
+                case .stop:
+                    break
+                }
                 break
             }
 
