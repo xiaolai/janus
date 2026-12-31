@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>PayloadContent</key>
+	<array>
+		<dict>
+			<key>PayloadDescription</key>
+			<string>Grants Accessibility TCC permission exclusively to the Developer ID signed JanusHost bundle.</string>
+			<key>PayloadDisplayName</key>
+			<string>JanusHost Accessibility PPPC</string>
+			<key>PayloadIdentifier</key>
+			<string>com.lixiaolai.janus.mdm.pppc</string>
+			<key>PayloadType</key>
+			<string>com.apple.TCC.configuration-profile-policy</string>
+			<key>PayloadUUID</key>
+			<string>&lt;UUID-1&gt;</string>
+			<key>PayloadVersion</key>
+			<integer>1</integer>
+			<key>Services</key>
+			<dict>
+				<key>Accessibility</key>
+				<array>
+					<dict>
+						<key>Allowed</key>
+						<true/>
+						<key>CodeRequirement</key>
+						<string>identifier "com.lixiaolai.janus.host" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "&lt;TEAM_ID&gt;"</string>
+						<key>Comment</key>
+						<string>Scoped Accessibility permission for JanusHost synthetic test target verification.</string>
+						<key>Identifier</key>
+						<string>com.lixiaolai.janus.host</string>
+						<key>IdentifierType</key>
+						<string>bundleID</string>
+					</dict>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>PayloadDescription</key>
+			<string>macOS 15.1+ only: bypasses recurring monthly ScreenCaptureKit consent alerts on supervised MDM hosts.</string>
+			<key>PayloadDisplayName</key>
+			<string>JanusHost Screen Capture Alert Bypass (macOS 15.1+)</string>
+			<key>PayloadIdentifier</key>
+			<string>com.lixiaolai.janus.mdm.sck</string>
+			<key>PayloadType</key>
+			<string>com.apple.applicationaccess</string>
+			<key>PayloadUUID</key>
+			<string>&lt;UUID-2&gt;</string>
+			<key>PayloadVersion</key>
+			<integer>1</integer>
+			<key>forceBypassScreenCaptureAlert</key>
+			<true/>
+		</dict>
+	</array>
+	<key>PayloadDescription</key>
+	<string>MDM configuration profile template for JanusHost Accessibility PPPC and macOS 15.1+ ScreenCapture alert bypass. Replace &lt;TEAM_ID&gt; and &lt;UUID-*&gt; placeholders before deployment.</string>
+	<key>PayloadDisplayName</key>
+	<string>JanusHost TCC and ScreenCapture Policy</string>
+	<key>PayloadIdentifier</key>
+	<string>com.lixiaolai.janus.mdm.profile</string>
+	<key>PayloadOrganization</key>
+	<string>&lt;ORGANIZATION&gt;</string>
+	<key>PayloadRemovalDisallowed</key>
+	<false/>
+	<key>PayloadScope</key>
+	<string>System</string>
+	<key>PayloadType</key>
+	<string>Configuration</string>
+	<key>PayloadUUID</key>
+	<string>&lt;UUID-PROFILE&gt;</string>
+	<key>PayloadVersion</key>
+	<integer>1</integer>
+</dict>
+</plist>

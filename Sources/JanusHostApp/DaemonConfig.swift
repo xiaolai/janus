@@ -1,0 +1,135 @@
+import Darwin
+import Foundation
+import JanusCapabilityAX
+import JanusCapabilityCapture
+import JanusCapabilityIdentity
+import JanusHostCore
+import JanusPolicy
+import JanusProtocol
+import JanusTransport
+
+struct DaemonOptions: Sendable {
+    var daemonOnly: Bool = false
+    var socketPath: String = JanusSocketPath.defaultPath
+    var allowlistPath: String = JanusSocketPath.defaultAllowlistPath
+    var auditLogPath: String = JanusSocketPath.defaultAuditLogPath
+    var allowAdhocDev: Bool = false
+
+    static func parse(arguments: [String]) -> DaemonOptions {
+        var opts = DaemonOptions()
+        var i = 1
+        while i < arguments.count {
+            let arg = arguments[i]
+            switch arg {
+            case "--daemon-only":
+                opts.daemonOnly = true
+            case "--allow-adhoc-dev":
+                opts.allowAdhocDev = true
+            case "--socket":
+                if i + 1 < arguments.count {
+                    opts.socketPath = arguments[i + 1]
+                    i += 1
+                }
+            case "--allowlist":
+                if i + 1 < arguments.count {
+                    opts.allowlistPath = arguments[i + 1]
+                    i += 1
+                }
+            case "--audit-log":
+                if i + 1 < arguments.count {
+                    opts.auditLogPath = arguments[i + 1]
+                    i += 1
+                }
+            default:
+                break
+            }
+            i += 1
+        }
+        return opts
+    }
+}
+
+enum RuntimeFactory {
+    static func buildRuntime(options: DaemonOptions) throws -> JanusHostRuntime {
+        let allowlist: AllowlistConfig
+        if FileManager.default.fileExists(atPath: options.allowlistPath) {
+            allowlist = try AllowlistLoader.load(from: options.allowlistPath)
+        } else {
+            allowlist = .empty
+        }
+
+        let auditLog = try AuditLog(path: options.auditLogPath)
+        let authenticator: any PeerAuthenticator
+        if options.allowAdhocDev {
+            authenticator = DarwinPeerAuthenticator(mode: .allowAdhocDev(allowedUID: getuid()))
+        } else {
+            authenticator = DarwinPeerAuthenticator(mode: .sameTeam(allowedBundleIDs: nil))
+        }
+
+        let tracker = LaunchGenerationTracker()
+        let providers: [any CapabilityProvider] = [
+            WindowTitleCapabilityProvider(tracker: tracker),
+            AXTreeCapabilityProvider(tracker: tracker),
+            CaptureCapabilityProvider(tracker: tracker),
+        ]
+        let registry = CapabilityRegistry(providers: providers)
+
+        return JanusHostRuntime(
+            hostVersion: "0.1.0",
+            socketPath: options.socketPath,
+            allowlist: allowlist,
+            auditLog: auditLog,
+            authenticator: authenticator,
+            registry: registry,
+            sessionProvider: SystemSessionProbe()
+        )
+    }
+
+    static func runDaemonAndExit(options: DaemonOptions) -> Never {
+        do {
+            let runtime = try buildRuntime(options: options)
+            try runtime.start()
+
+            let ready: [String: Any] = [
+                "status": "ready",
+                "socket": options.socketPath,
+                "policyVersion": runtime.allowlist.policyVersion,
+                "pid": getpid(),
+                "authMode": options.allowAdhocDev ? "allow-adhoc-dev" : "same-team",
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: ready, options: [.sortedKeys]),
+               let line = String(data: data, encoding: .utf8) {
+                print(line)
+                fflush(stdout)
+            }
+
+            signal(SIGTERM, SIG_IGN)
+            signal(SIGINT, SIG_IGN)
+            let sigQueue = DispatchQueue(label: "com.lixiaolai.janus.host.signals")
+            let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: sigQueue)
+            let intSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: sigQueue)
+
+            let shutdown: @Sendable () -> Void = {
+                runtime.stop()
+                exit(0)
+            }
+            termSource.setEventHandler(handler: shutdown)
+            intSource.setEventHandler(handler: shutdown)
+            termSource.resume()
+            intSource.resume()
+
+            dispatchMain()
+        } catch {
+            let errObj: [String: Any] = [
+                "status": "error",
+                "error": String(describing: error),
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: errObj, options: [.sortedKeys]),
+               let line = String(data: data, encoding: .utf8) {
+                fputs(line + "\n", stderr)
+                fflush(stderr)
+            }
+            exit(1)
+        }
+    }
+}

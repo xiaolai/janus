@@ -1,0 +1,182 @@
+@testable import JanusProtocol
+import XCTest
+
+final class JanusProtocolTests: XCTestCase {
+    func testErrorCodeNumericMappingComplete() {
+        XCTAssertNil(JanusErrorCode(numericCode: 0))
+        XCTAssertEqual(JanusErrorCode.okCode, 0)
+
+        let expected: [(UInt64, JanusErrorCode, Int32)] = [
+            (1, .policyDenied, 10),
+            (2, .permissionRequired, 11),
+            (3, .permissionUnknown, 11),
+            (4, .sessionLocked, 12),
+            (5, .guiAbsent, 12),
+            (6, .hostUnavailable, 12),
+            (7, .targetUnavailable, 13),
+            (8, .targetBusy, 14),
+            (9, .targetDegraded, 14),
+            (10, .deadlineExceeded, 15),
+            (11, .approvalExpiring, 16),
+            (12, .pickerStalled, 16),
+            (13, .invalidRequest, 2),
+            (14, .peerRejected, 77),
+            (15, .internalError, 1),
+        ]
+
+        XCTAssertEqual(expected.count, JanusErrorCode.allCases.count)
+        for (code, errorCase, exitCode) in expected {
+            XCTAssertEqual(errorCase.numericCode, code)
+            XCTAssertEqual(JanusErrorCode(numericCode: code), errorCase)
+            XCTAssertEqual(errorCase.cliExitCode, exitCode)
+        }
+        XCTAssertNil(JanusErrorCode(numericCode: 16))
+        XCTAssertNil(JanusErrorCode(numericCode: .max))
+    }
+
+    func testFrameCodecBounds() throws {
+        // 0 bytes rejected
+        XCTAssertThrowsError(try FrameCodec.encode(Data())) { err in
+            XCTAssertEqual(err as? FrameCodecError, .emptyFrame)
+        }
+        XCTAssertThrowsError(try FrameCodec.validateLength(0)) { err in
+            XCTAssertEqual(err as? FrameCodecError, .emptyFrame)
+        }
+
+        // Exact 1 MiB accepted
+        let oneMiB = Data(repeating: 0x61, count: FrameCodec.maxFrameBytes)
+        let encodedMax = try FrameCodec.encode(oneMiB)
+        XCTAssertEqual(encodedMax.count, FrameCodec.headerSize + FrameCodec.maxFrameBytes)
+        let decodedMax = try FrameCodec.decodeFrame(from: encodedMax)
+        XCTAssertEqual(decodedMax.payload.count, FrameCodec.maxFrameBytes)
+        XCTAssertEqual(decodedMax.consumed, encodedMax.count)
+
+        // 1 MiB + 1 rejected
+        let tooLarge = Data(repeating: 0x61, count: FrameCodec.maxFrameBytes + 1)
+        XCTAssertThrowsError(try FrameCodec.encode(tooLarge)) { err in
+            XCTAssertEqual(
+                err as? FrameCodecError,
+                .frameTooLarge(actual: FrameCodec.maxFrameBytes + 1, max: FrameCodec.maxFrameBytes)
+            )
+        }
+        XCTAssertThrowsError(try FrameCodec.validateLength(UInt32(FrameCodec.maxFrameBytes + 1)))
+
+        // Truncated header & payload
+        XCTAssertThrowsError(try FrameCodec.decodeFrame(from: Data([0x00, 0x00]))) { err in
+            XCTAssertEqual(err as? FrameCodecError, .truncatedHeader(actual: 2))
+        }
+        let partial = Data([0x00, 0x00, 0x00, 0x0A, 0x61, 0x62])
+        XCTAssertThrowsError(try FrameCodec.decodeFrame(from: partial)) { err in
+            XCTAssertEqual(err as? FrameCodecError, .truncatedPayload(expected: 10, actual: 2))
+        }
+
+        // Invalid UTF-8 & invalid JSON
+        XCTAssertThrowsError(try FrameCodec.decodeJSON(JanusRequest.self, from: Data([0xFF, 0xFE]))) { err in
+            XCTAssertEqual(err as? FrameCodecError, .invalidUTF8)
+        }
+        XCTAssertThrowsError(try FrameCodec.decodeJSON(JanusRequest.self, from: Data("{bad".utf8))) { err in
+            guard case .invalidJSON = err as? FrameCodecError else {
+                return XCTFail("Expected invalidJSON, got \(err)")
+            }
+        }
+    }
+
+    func testSchemaRoundtrips() throws {
+        let req = JanusRequest(
+            requestId: "req-123",
+            operation: JanusOperation.testWindowTitle,
+            deadlineMs: 2500,
+            params: ["target": "fixture-app"]
+        )
+        let reqFrame = try FrameCodec.encodeJSON(req)
+        let decodedReqFrame = try FrameCodec.decodeFrame(from: reqFrame)
+        let decodedReq = try FrameCodec.decodeJSON(JanusRequest.self, from: decodedReqFrame.payload)
+        XCTAssertEqual(decodedReq, req)
+
+        let readiness = ReadinessReport(
+            sessionState: "unlocked_aqua",
+            permissions: ["Accessibility": "granted", "ScreenCapture": "required"],
+            capabilities: [
+                CapabilityStatus(name: "test_window.title", status: "ready", requiredService: "Accessibility", readOnly: true),
+            ]
+        )
+        let health = HealthReport(
+            status: "ok",
+            hostVersion: "0.1.0",
+            policyVersion: "v1",
+            uptimeMs: 42,
+            openBreakers: [],
+            readiness: readiness
+        )
+        let resp = JanusResponse.success(
+            requestId: "req-123",
+            operation: JanusOperation.health,
+            policyVersion: "v1",
+            durationMs: 3,
+            payload: .health(health)
+        )
+        let respFrame = try FrameCodec.encodeJSON(resp)
+        let decodedResp = try FrameCodec.decodeJSON(
+            JanusResponse.self,
+            from: try FrameCodec.decodeFrame(from: respFrame).payload
+        )
+        XCTAssertEqual(decodedResp, resp)
+
+        let node = AXTreeNode(
+            identifier: "toggle.1",
+            title: "Enable",
+            role: "AXCheckBox",
+            bounds: AXBounds(x: 10, y: 20, width: 100, height: 24),
+            isEnabled: true,
+            hasKeyboardFocus: false,
+            toggleState: "unknown",
+            hasActiveSheet: true,
+            children: []
+        )
+        let treeResp = JanusResponse.success(
+            requestId: "req-tree",
+            operation: JanusOperation.axTree,
+            policyVersion: "v1",
+            durationMs: 7,
+            payload: .axTree(node)
+        )
+        let treeDecoded = try FrameCodec.decodeJSON(
+            JanusResponse.self,
+            from: try FrameCodec.decodeFrame(from: try FrameCodec.encodeJSON(treeResp)).payload
+        )
+        XCTAssertEqual(treeDecoded, treeResp)
+    }
+
+    func testSocketPathValidation() throws {
+        XCTAssertThrowsError(try JanusSocketPath.validate("")) { err in
+            XCTAssertEqual(err as? SocketPathError, .empty)
+        }
+        XCTAssertThrowsError(try JanusSocketPath.validate("relative/janus.sock")) { err in
+            XCTAssertEqual(err as? SocketPathError, .notAbsolute)
+        }
+        XCTAssertThrowsError(try JanusSocketPath.validate("/var/run/../janus.sock")) { err in
+            XCTAssertEqual(err as? SocketPathError, .containsTraversal)
+        }
+        XCTAssertThrowsError(try JanusSocketPath.validate("/tmp/janus.sock")) { err in
+            XCTAssertEqual(err as? SocketPathError, .temporaryDirectoryForbidden)
+        }
+        XCTAssertThrowsError(try JanusSocketPath.validate("/private/tmp/janus.sock")) { err in
+            XCTAssertEqual(err as? SocketPathError, .temporaryDirectoryForbidden)
+        }
+        XCTAssertThrowsError(try JanusSocketPath.validate("/var/folders/a\0b.sock")) { err in
+            XCTAssertEqual(err as? SocketPathError, .containsNUL)
+        }
+
+        // Exact 104 bytes rejected, 103 bytes accepted
+        let path104 = "/" + String(repeating: "a", count: 103)
+        XCTAssertEqual(path104.utf8.count, 104)
+        XCTAssertThrowsError(try JanusSocketPath.validate(path104)) { err in
+            XCTAssertEqual(err as? SocketPathError, .exceedsSunPathLimit(actual: 104, limit: 104))
+        }
+        let path103 = "/" + String(repeating: "a", count: 102)
+        XCTAssertEqual(try JanusSocketPath.validate(path103), path103)
+
+        // Internal override permits /tmp strictly for unit-test verification
+        XCTAssertEqual(try JanusSocketPath.validate("/tmp/janus.sock", allowTemporaryOverride: true), "/tmp/janus.sock")
+    }
+}

@@ -1,0 +1,284 @@
+import Darwin
+import Foundation
+import JanusHostCore
+import JanusPolicy
+import JanusProtocol
+import JanusTransport
+import XCTest
+
+private struct AllowPeerAuth: PeerAuthenticator {
+    func authenticate(socketFD: Int32) throws -> PeerIdentity {
+        PeerIdentity(
+            uid: getuid(),
+            pid: getpid(),
+            pidVersion: 1,
+            bundleIdentifier: "com.example.test-peer",
+            teamIdentifier: nil,
+            requirementMatched: true
+        )
+    }
+}
+
+private final class StubTitleProvider: CapabilityProvider, @unchecked Sendable {
+    let descriptor = CapabilityDescriptor(
+        name: JanusOperation.testWindowTitle,
+        requiredService: "Accessibility",
+        readOnly: true,
+        maxDeadlineMs: 5000
+    )
+
+    var tccState: TCCState = .granted
+    var gate: DispatchSemaphore?
+    var titleToReturn: String = "SECRET_TITLE_CANARY_42"
+    var attachFDOnReturn: Bool = false
+
+    func preflight() -> CapabilityPreflight {
+        CapabilityPreflight(state: tccState, service: "Accessibility")
+    }
+
+    func execute(
+        request: JanusRequest,
+        target: AllowlistTarget,
+        deadline: DispatchTime
+    ) throws -> CapabilityExecutionResult {
+        if let gate {
+            _ = gate.wait(timeout: .now() + .seconds(5))
+        }
+        let fd: Int32? = attachFDOnReturn
+            ? (try? SocketFDTransfer.createAnonymousFD(with: Data("late".utf8)))
+            : nil
+        return CapabilityExecutionResult(
+            payload: .windowTitle(WindowTitleResult(
+                targetId: target.id,
+                pid: 1234,
+                launchGeneration: "1234-99",
+                title: titleToReturn,
+                hasActiveSheet: false
+            )),
+            attachedFD: fd
+        )
+    }
+}
+
+final class JanusHostCoreTests: XCTestCase {
+    func testFullPipelineAndAuditCanaryRedaction() throws {
+        let dir = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let socketPath = dir.appendingPathComponent("h.sock").path
+        let auditPath = dir.appendingPathComponent("audit.log").path
+        let provider = StubTitleProvider()
+        let allowlist = AllowlistConfig(
+            policyVersion: "v1-core",
+            targets: [AllowlistTarget(
+                id: "fixture-app",
+                bundleIdentifier: "com.example.JanusTestTarget",
+                allowedOperations: [JanusOperation.testWindowTitle]
+            )]
+        )
+        let runtime = JanusHostRuntime(
+            socketPath: socketPath,
+            allowlist: allowlist,
+            auditLog: try AuditLog(path: auditPath),
+            authenticator: AllowPeerAuth(),
+            registry: CapabilityRegistry(providers: [provider]),
+            sessionProvider: StaticSessionStateProvider(.unlockedAqua)
+        )
+        try runtime.start()
+        defer { runtime.stop() }
+
+        let resp = try UnixSocketClient.send(
+            request: JanusRequest(
+                requestId: "req-ok-1",
+                operation: JanusOperation.testWindowTitle,
+                params: ["target": "fixture-app"]
+            ),
+            socketPath: socketPath
+        )
+        XCTAssertTrue(resp.response.ok)
+        if case .windowTitle(let titleRes) = resp.response.payload {
+            XCTAssertEqual(titleRes.title, "SECRET_TITLE_CANARY_42")
+        } else {
+            XCTFail("Expected windowTitle payload")
+        }
+
+        // Disallowed target refused
+        let denied = try UnixSocketClient.send(
+            request: JanusRequest(
+                requestId: "req-deny-1",
+                operation: JanusOperation.testWindowTitle,
+                params: ["target": "unauthorized-app"]
+            ),
+            socketPath: socketPath
+        )
+        XCTAssertFalse(denied.response.ok)
+        XCTAssertEqual(denied.response.error?.code, .policyDenied)
+
+        // Audit log must NEVER contain window title canary
+        let auditContents = try String(contentsOfFile: auditPath, encoding: .utf8)
+        XCTAssertFalse(auditContents.contains("SECRET_TITLE_CANARY_42"))
+        XCTAssertTrue(auditContents.contains("req-ok-1"))
+        XCTAssertTrue(auditContents.contains("POLICY_DENIED"))
+    }
+
+    /// 100-call simulated hung-target flood:
+    /// - 3 hangs trip CB -> Open (`DEADLINE_EXCEEDED`)
+    /// - remaining 97 calls fail fast (`TARGET_DEGRADED`)
+    /// - concurrent `health` probes stay `p95 < 50ms` even while a worker is actively blocked
+    /// - late result (with attached FD) is cleanly discarded without leaking
+    func testHundredCallHungTargetFloodAndControlPlaneLatency() throws {
+        let dir = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let socketPath = dir.appendingPathComponent("f.sock").path
+        let auditPath = dir.appendingPathComponent("audit.log").path
+
+        let gate = DispatchSemaphore(value: 0)
+        let provider = StubTitleProvider()
+        provider.gate = gate
+        provider.attachFDOnReturn = true
+
+        let allowlist = AllowlistConfig(
+            policyVersion: "v1-flood",
+            targets: [AllowlistTarget(
+                id: "hung-target",
+                bundleIdentifier: "com.example.Hung",
+                allowedOperations: [JanusOperation.testWindowTitle]
+            )]
+        )
+
+        let lateDiscardSem = DispatchSemaphore(value: 0)
+        let workerPool = PerPIDWorkerPool(onLateDiscard: { _ in
+            lateDiscardSem.signal()
+        })
+        let breakerRegistry = CircuitBreakerRegistry(
+            threshold: 3,
+            backoffSchedule: [60.0]
+        )
+
+        let runtime = JanusHostRuntime(
+            socketPath: socketPath,
+            allowlist: allowlist,
+            auditLog: try AuditLog(path: auditPath),
+            authenticator: AllowPeerAuth(),
+            registry: CapabilityRegistry(providers: [provider]),
+            sessionProvider: StaticSessionStateProvider(.unlockedAqua),
+            circuitBreakers: breakerRegistry,
+            workerPool: workerPool
+        )
+        try runtime.start()
+        defer { runtime.stop() }
+
+        // 1. Trigger 3 hangs (sequentially releasing the gate between hangs so the slot frees after each late discard).
+        var deadlineCount = 0
+        for i in 0..<3 {
+            let res = try UnixSocketClient.send(
+                request: JanusRequest(
+                    requestId: "hang-\(i)",
+                    operation: JanusOperation.testWindowTitle,
+                    deadlineMs: 60,
+                    params: ["target": "hung-target"]
+                ),
+                socketPath: socketPath,
+                timeoutMs: 1000
+            )
+            XCTAssertFalse(res.response.ok)
+            XCTAssertEqual(res.response.error?.code, .deadlineExceeded)
+            deadlineCount += 1
+
+            // While the worker is actively blocked, concurrent target call gets TARGET_BUSY
+            // while control-lane health still responds immediately.
+            if i == 0 {
+                let busy = try UnixSocketClient.send(
+                    request: JanusRequest(
+                        requestId: "busy-check",
+                        operation: JanusOperation.testWindowTitle,
+                        deadlineMs: 200,
+                        params: ["target": "hung-target"]
+                    ),
+                    socketPath: socketPath,
+                    timeoutMs: 500
+                )
+                XCTAssertFalse(busy.response.ok)
+                XCTAssertEqual(busy.response.error?.code, .targetBusy)
+
+                let tHealth = DispatchTime.now().uptimeNanoseconds
+                let liveHealth = try UnixSocketClient.send(
+                    request: JanusRequest(requestId: "health-during-hang", operation: JanusOperation.health),
+                    socketPath: socketPath,
+                    timeoutMs: 200
+                )
+                let liveHealthMs = Double(DispatchTime.now().uptimeNanoseconds - tHealth) / 1_000_000.0
+                XCTAssertTrue(liveHealth.response.ok)
+                XCTAssertLessThan(liveHealthMs, 50.0)
+            }
+
+            // Release hung worker, wait for late-result discard & slot release before next hang.
+            gate.signal()
+            XCTAssertEqual(lateDiscardSem.wait(timeout: .now() + .seconds(2)), .success)
+            let waitDeadline = Date().addingTimeInterval(1.0)
+            while workerPool.isInFlight(targetID: "hung-target") && Date() < waitDeadline {
+                usleep(2_000)
+            }
+            XCTAssertFalse(workerPool.isInFlight(targetID: "hung-target"))
+        }
+        XCTAssertEqual(deadlineCount, 3)
+        XCTAssertEqual(workerPool.lateDiscardCount(), 3)
+        XCTAssertEqual(breakerRegistry.openBreakers(), ["hung-target"])
+
+        // 2. Send remaining 97 calls against the open breaker — every one returns TARGET_DEGRADED fast!
+        var degradedCount = 0
+        for i in 3..<100 {
+            let res = try UnixSocketClient.send(
+                request: JanusRequest(
+                    requestId: "flood-\(i)",
+                    operation: JanusOperation.testWindowTitle,
+                    deadlineMs: 500,
+                    params: ["target": "hung-target"]
+                ),
+                socketPath: socketPath,
+                timeoutMs: 1000
+            )
+            XCTAssertFalse(res.response.ok)
+            XCTAssertEqual(res.response.error?.code, .targetDegraded)
+            degradedCount += 1
+        }
+        XCTAssertEqual(degradedCount, 97)
+
+        // 3. Measure 25 control-lane `health` calls while breaker is Open — p95 must stay < 50ms.
+        var latenciesMs: [Double] = []
+        for i in 0..<25 {
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            let healthResp = try UnixSocketClient.send(
+                request: JanusRequest(requestId: "health-\(i)", operation: JanusOperation.health),
+                socketPath: socketPath,
+                timeoutMs: 500
+            )
+            let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
+            XCTAssertTrue(healthResp.response.ok)
+            if case .health(let report) = healthResp.response.payload {
+                XCTAssertEqual(report.status, "degraded")
+                XCTAssertEqual(report.openBreakers, ["hung-target"])
+            } else {
+                XCTFail("Expected health payload")
+            }
+            latenciesMs.append(elapsedMs)
+        }
+        latenciesMs.sort()
+        let p95 = latenciesMs[Int(Double(latenciesMs.count - 1) * 0.95)]
+        XCTAssertLessThan(p95, 50.0, "Control-lane health p95 latency exceeded 50ms: \(p95)ms")
+        XCTAssertEqual(workerPool.activeInFlightCount(), 0)
+    }
+
+    private func makeShortTempDir() throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jh-\(UUID().uuidString.prefix(6))")
+        try FileManager.default.createDirectory(
+            at: url,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        chmod(url.path, 0o700)
+        return url
+    }
+}

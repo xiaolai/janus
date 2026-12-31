@@ -1,0 +1,108 @@
+// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "Janus",
+    platforms: [
+        .macOS(.v14),
+    ],
+    products: [
+        .library(name: "JanusProtocol", targets: ["JanusProtocol"]),
+        .library(name: "JanusPolicy", targets: ["JanusPolicy"]),
+        .library(name: "JanusTransport", targets: ["JanusTransport"]),
+        .library(name: "JanusHostCore", targets: ["JanusHostCore"]),
+        .library(name: "JanusCapabilityAX", targets: ["JanusCapabilityAX"]),
+        .library(name: "JanusCapabilityIdentity", targets: ["JanusCapabilityIdentity"]),
+        .library(name: "JanusCapabilityCapture", targets: ["JanusCapabilityCapture"]),
+        .executable(name: "JanusHostApp", targets: ["JanusHostApp"]),
+        .executable(name: "janus", targets: ["JanusCLI"]),
+        .executable(name: "janus-mcp", targets: ["JanusMCP"]),
+        .executable(name: "JanusTestTargetApp", targets: ["JanusTestTargetApp"]),
+    ],
+    targets: [
+        // Layer 1 — Pure Foundation / policy logic (zero GUI or TCC imports)
+        .target(
+            name: "JanusProtocol",
+            dependencies: []
+        ),
+        .target(
+            name: "JanusPolicy",
+            dependencies: ["JanusProtocol"]
+        ),
+
+        // Layer 2 — AF_UNIX framing, peer authentication, SCM_RIGHTS
+        .target(
+            name: "JanusTransport",
+            dependencies: ["JanusProtocol"]
+        ),
+
+        // Layer 3 — Host pipeline, per-PID worker pool, static capabilities
+        .target(
+            name: "JanusHostCore",
+            dependencies: ["JanusProtocol", "JanusPolicy", "JanusTransport"]
+        ),
+        .target(
+            name: "JanusCapabilityIdentity",
+            dependencies: ["JanusHostCore", "JanusProtocol", "JanusPolicy"]
+        ),
+        .target(
+            name: "JanusCapabilityAX",
+            dependencies: ["JanusHostCore", "JanusProtocol", "JanusPolicy", "JanusCapabilityIdentity"]
+        ),
+        .target(
+            name: "JanusCapabilityCapture",
+            dependencies: ["JanusHostCore", "JanusProtocol", "JanusPolicy", "JanusTransport", "JanusCapabilityIdentity"]
+        ),
+
+        // Layer 4 — Thin CLI/MCP adapters & signed SwiftUI host app
+        .executableTarget(
+            name: "JanusHostApp",
+            dependencies: [
+                "JanusProtocol",
+                "JanusPolicy",
+                "JanusTransport",
+                "JanusHostCore",
+                "JanusCapabilityAX",
+                "JanusCapabilityIdentity",
+                "JanusCapabilityCapture",
+            ]
+        ),
+        .executableTarget(
+            name: "JanusCLI",
+            dependencies: ["JanusProtocol", "JanusTransport"]
+        ),
+        .executableTarget(
+            name: "JanusMCP",
+            dependencies: ["JanusProtocol", "JanusTransport"]
+        ),
+
+        // Controllable synthetic test target app (fixture only)
+        .executableTarget(
+            name: "JanusTestTargetApp",
+            dependencies: [],
+            path: "Fixtures/JanusTestTargetApp"
+        ),
+
+        // Tests
+        .testTarget(
+            name: "JanusProtocolTests",
+            dependencies: ["JanusProtocol"]
+        ),
+        .testTarget(
+            name: "JanusPolicyTests",
+            dependencies: ["JanusPolicy", "JanusProtocol"]
+        ),
+        .testTarget(
+            name: "JanusTransportTests",
+            dependencies: ["JanusTransport", "JanusProtocol"]
+        ),
+        .testTarget(
+            name: "JanusHostCoreTests",
+            dependencies: ["JanusHostCore", "JanusProtocol", "JanusPolicy", "JanusTransport"]
+        ),
+        .testTarget(
+            name: "JanusMCPTests",
+            dependencies: ["JanusProtocol", "JanusPolicy", "JanusTransport", "JanusHostCore", "JanusMCP"]
+        ),
+    ]
+)

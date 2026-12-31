@@ -1,0 +1,205 @@
+import Darwin
+import Foundation
+import JanusHostCore
+import JanusPolicy
+import JanusProtocol
+import JanusTransport
+import XCTest
+
+private struct MCPTestAuth: PeerAuthenticator {
+    func authenticate(socketFD: Int32) throws -> PeerIdentity {
+        PeerIdentity(
+            uid: getuid(),
+            pid: getpid(),
+            pidVersion: 1,
+            bundleIdentifier: "com.example.janus-mcp",
+            teamIdentifier: nil,
+            requirementMatched: true
+        )
+    }
+}
+
+private final class MCPStubTitleProvider: CapabilityProvider {
+    let descriptor = CapabilityDescriptor(
+        name: JanusOperation.testWindowTitle,
+        requiredService: "Accessibility",
+        readOnly: true,
+        maxDeadlineMs: 5000
+    )
+
+    func preflight() -> CapabilityPreflight {
+        CapabilityPreflight(state: .granted, service: "Accessibility")
+    }
+
+    func execute(
+        request: JanusRequest,
+        target: AllowlistTarget,
+        deadline: DispatchTime
+    ) throws -> CapabilityExecutionResult {
+        CapabilityExecutionResult(payload: .windowTitle(WindowTitleResult(
+            targetId: target.id,
+            pid: 4321,
+            launchGeneration: "4321-1",
+            title: "MCP Live Window",
+            hasActiveSheet: false
+        )))
+    }
+}
+
+final class JanusMCPTests: XCTestCase {
+    func testMCPStdioParityAgainstRealHostServer() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jm-\(UUID().uuidString.prefix(6))")
+        try FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        chmod(dir.path, 0o700)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let socketPath = dir.appendingPathComponent("m.sock").path
+        let auditPath = dir.appendingPathComponent("audit.log").path
+
+        let runtime = JanusHostRuntime(
+            socketPath: socketPath,
+            allowlist: AllowlistConfig(
+                policyVersion: "v1-mcp",
+                targets: [AllowlistTarget(
+                    id: "fixture-app",
+                    bundleIdentifier: "com.example.JanusTestTarget",
+                    allowedOperations: [JanusOperation.testWindowTitle]
+                )]
+            ),
+            auditLog: try AuditLog(path: auditPath),
+            authenticator: MCPTestAuth(),
+            registry: CapabilityRegistry(providers: [MCPStubTitleProvider()]),
+            sessionProvider: StaticSessionStateProvider(.unlockedAqua)
+        )
+        try runtime.start()
+        defer { runtime.stop() }
+
+        let mcpBinary = try locateMCPBinary()
+        let lines = try runMCPSession(
+            binaryURL: mcpBinary,
+            socketPath: socketPath,
+            requests: [
+                #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
+                #"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+                #"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+                #"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
+                #"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"test_window.title","arguments":{"target":"fixture-app"}}}"#,
+                #"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"test_window.title","arguments":{"target":"not-allowed"}}}"#,
+            ]
+        )
+
+        // Notification produces no output, so 5 responses expected.
+        XCTAssertEqual(lines.count, 5)
+        let byID = Dictionary(uniqueKeysWithValues: lines.compactMap { obj -> (Int, [String: Any])? in
+            guard let id = obj["id"] as? Int else { return nil }
+            return (id, obj)
+        })
+
+        // 1. initialize
+        let initResult = byID[1]?["result"] as? [String: Any]
+        XCTAssertEqual(initResult?["protocolVersion"] as? String, "2025-11-25")
+
+        // 2. ping
+        XCTAssertNotNil(byID[2]?["result"])
+
+        // 3. tools/list dynamically matches host capabilities + control verbs
+        let tools = ((byID[3]?["result"] as? [String: Any])?["tools"] as? [[String: Any]]) ?? []
+        let toolNames = Set(tools.compactMap { $0["name"] as? String })
+        XCTAssertTrue(toolNames.contains("health"))
+        XCTAssertTrue(toolNames.contains("capabilities.list"))
+        XCTAssertTrue(toolNames.contains("test_window.title"))
+
+        // 4. tools/call success -> isError false + structuredContent
+        let okResult = byID[4]?["result"] as? [String: Any]
+        XCTAssertEqual(okResult?["isError"] as? Bool, false)
+        let okStructured = okResult?["structuredContent"] as? [String: Any]
+        XCTAssertEqual(okStructured?["ok"] as? Bool, true)
+        XCTAssertEqual(okStructured?["policyVersion"] as? String, "v1-mcp")
+        let contentArr = okResult?["content"] as? [[String: Any]]
+        XCTAssertEqual(contentArr?.first?["type"] as? String, "text")
+
+        // 5. tools/call policy denied -> isError true + structuredContent POLICY_DENIED
+        let errResult = byID[5]?["result"] as? [String: Any]
+        XCTAssertEqual(errResult?["isError"] as? Bool, true)
+        let errStructured = errResult?["structuredContent"] as? [String: Any]
+        let errObj = errStructured?["error"] as? [String: Any]
+        XCTAssertEqual(errObj?["code"] as? String, "POLICY_DENIED")
+    }
+
+    func testMCPOfflineHostFailsClosed() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jm-\(UUID().uuidString.prefix(6))")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let mcpBinary = try locateMCPBinary()
+        let lines = try runMCPSession(
+            binaryURL: mcpBinary,
+            socketPath: dir.appendingPathComponent("missing.sock").path,
+            requests: [
+                #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"health","arguments":{}}}"#,
+            ]
+        )
+        XCTAssertEqual(lines.count, 1)
+        let result = lines[0]["result"] as? [String: Any]
+        XCTAssertEqual(result?["isError"] as? Bool, true)
+        let structured = result?["structuredContent"] as? [String: Any]
+        let err = structured?["error"] as? [String: Any]
+        XCTAssertEqual(err?["code"] as? String, "HOST_UNAVAILABLE")
+    }
+
+    private func locateMCPBinary() throws -> URL {
+        // SwiftPM places built executables alongside the `.xctest` bundle.
+        let bundleURL = Bundle(for: type(of: self)).bundleURL
+        let sibling = bundleURL.deletingLastPathComponent().appendingPathComponent("janus-mcp")
+        if FileManager.default.isExecutableFile(atPath: sibling.path) {
+            return sibling
+        }
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let debugBin = repoRoot.appendingPathComponent(".build/debug/janus-mcp")
+        if FileManager.default.isExecutableFile(atPath: debugBin.path) {
+            return debugBin
+        }
+        throw NSError(domain: "JanusMCPTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "janus-mcp binary not found"])
+    }
+
+    private func runMCPSession(binaryURL: URL, socketPath: String, requests: [String]) throws -> [[String: Any]] {
+        let proc = Process()
+        proc.executableURL = binaryURL
+        proc.arguments = ["--socket", socketPath]
+        let stdinPipe = Pipe()
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        proc.standardInput = stdinPipe
+        proc.standardOutput = stdoutPipe
+        proc.standardError = stderrPipe
+
+        try proc.run()
+        let payload = requests.joined(separator: "\n") + "\n"
+        stdinPipe.fileHandleForWriting.write(Data(payload.utf8))
+        stdinPipe.fileHandleForWriting.closeFile()
+
+        let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        XCTAssertEqual(proc.terminationStatus, 0, String(data: stderrPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "")
+
+        let text = String(decoding: outData, as: UTF8.self)
+        return try text
+            .split(separator: "\n")
+            .map { line in
+                guard let data = String(line).data(using: .utf8),
+                      let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    throw NSError(domain: "JanusMCPTests", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid JSON line: \(line)"])
+                }
+                return obj
+            }
+    }
+}
