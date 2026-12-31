@@ -22,6 +22,20 @@ enum JanusHostTokens {
     static let sheetMinHeight: CGFloat = 560
     static let sheetIdealHeight: CGFloat = 640
 
+    static let totpSheetMinWidth: CGFloat = 460
+    static let totpSheetIdealWidth: CGFloat = 500
+    static let totpSheetMinHeight: CGFloat = 560
+    static let totpSheetIdealHeight: CGFloat = 620
+
+    static let stepUpVerifySheetMinWidth: CGFloat = 380
+    static let stepUpVerifySheetIdealWidth: CGFloat = 420
+    static let stepUpVerifySheetMinHeight: CGFloat = 250
+    static let stepUpVerifySheetIdealHeight: CGFloat = 280
+
+    static let qrCodeDisplaySize: CGFloat = 176
+    static let qrCodeRenderScale: CGFloat = 8
+    static let qrQuietZonePadding: CGFloat = 12
+
     // MARK: - Spacing & Padding
     static let spacingXS: CGFloat = 4
     static let spacingSM: CGFloat = 6

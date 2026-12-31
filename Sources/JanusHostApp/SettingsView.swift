@@ -4,6 +4,48 @@ import JanusPolicy
 import JanusProtocol
 import SwiftUI
 
+private enum HostWorkspaceSheet: Identifiable {
+    case addTarget
+    case totpEnroll(HostUIModel.StagedTOTPEnrollment)
+
+    var id: String {
+        switch self {
+        case .addTarget:
+            return "addTarget"
+        case .totpEnroll:
+            return "totpEnroll"
+        }
+    }
+
+    var minWidth: CGFloat {
+        switch self {
+        case .addTarget: JanusHostTokens.sheetMinWidth
+        case .totpEnroll: JanusHostTokens.totpSheetMinWidth
+        }
+    }
+
+    var idealWidth: CGFloat {
+        switch self {
+        case .addTarget: JanusHostTokens.sheetIdealWidth
+        case .totpEnroll: JanusHostTokens.totpSheetIdealWidth
+        }
+    }
+
+    var minHeight: CGFloat {
+        switch self {
+        case .addTarget: JanusHostTokens.sheetMinHeight
+        case .totpEnroll: JanusHostTokens.totpSheetMinHeight
+        }
+    }
+
+    var idealHeight: CGFloat {
+        switch self {
+        case .addTarget: JanusHostTokens.sheetIdealHeight
+        case .totpEnroll: JanusHostTokens.totpSheetIdealHeight
+        }
+    }
+}
+
 struct HostWorkspaceView: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -12,21 +54,24 @@ struct HostWorkspaceView: View {
     let updaterController: JanusUpdaterController
     let initialSection: JanusSidebarSection
     let initialShowAddTarget: Bool
+    let initialShowTOTPEnroll: Bool
 
     @State private var selectedSection: JanusSidebarSection?
-    @State private var showingAddTargetSheet = false
+    @State private var activeSheet: HostWorkspaceSheet?
     @State private var appliedInitialState = false
 
     init(
         uiModel: HostUIModel,
         updaterController: JanusUpdaterController,
         initialSection: JanusSidebarSection = .overview,
-        initialShowAddTarget: Bool = false
+        initialShowAddTarget: Bool = false,
+        initialShowTOTPEnroll: Bool = false
     ) {
         self.uiModel = uiModel
         self.updaterController = updaterController
         self.initialSection = initialSection
         self.initialShowAddTarget = initialShowAddTarget
+        self.initialShowTOTPEnroll = initialShowTOTPEnroll
         _selectedSection = State(initialValue: initialSection)
     }
 
@@ -52,6 +97,9 @@ struct HostWorkspaceView: View {
                     ToolbarItem(placement: .primaryAction) {
                         Button {
                             uiModel.refresh()
+                            if activeSection == .tccCleaner {
+                                uiModel.refreshTCCScan()
+                            }
                         } label: {
                             Label("Refresh Status", systemImage: "arrow.clockwise")
                         }
@@ -83,7 +131,7 @@ struct HostWorkspaceView: View {
         .background(
             LiveRefreshTicker(
                 uiModel: uiModel,
-                isPaused: showingAddTargetSheet
+                isPaused: activeSheet != nil
             )
         )
         .frame(
@@ -95,13 +143,43 @@ struct HostWorkspaceView: View {
             if !appliedInitialState {
                 appliedInitialState = true
                 selectedSection = initialSection
+                if initialSection == .tccCleaner {
+                    uiModel.scanTCCIfNeeded()
+                }
                 if initialShowAddTarget {
                     presentAddTargetSheet()
+                } else if initialShowTOTPEnroll {
+                    presentTOTPEnrollSheet()
                 }
             }
         }
-        .sheet(isPresented: $showingAddTargetSheet) {
-            AddTargetSheet(uiModel: uiModel)
+        .onChange(of: selectedSection) { _, newSection in
+            if newSection == .tccCleaner {
+                uiModel.scanTCCIfNeeded()
+            } else if newSection == .stepUpAuth {
+                uiModel.refresh()
+            }
+        }
+        .sheet(item: $activeSheet) { sheet in
+            Group {
+                switch sheet {
+                case .addTarget:
+                    AddTargetSheet(uiModel: uiModel)
+                case .totpEnroll(let staged):
+                    TOTPEnrollmentSheet(
+                        uiModel: uiModel,
+                        enrollment: staged
+                    ) {
+                        activeSheet = nil
+                    }
+                }
+            }
+            .frame(
+                minWidth: sheet.minWidth,
+                idealWidth: sheet.idealWidth,
+                minHeight: sheet.minHeight,
+                idealHeight: sheet.idealHeight
+            )
         }
     }
 
@@ -120,10 +198,21 @@ struct HostWorkspaceView: View {
 
     private func presentAddTargetSheet() {
         if reduceMotion {
-            showingAddTargetSheet = true
+            activeSheet = .addTarget
         } else {
             withAnimation(.snappy(duration: JanusHostTokens.motionDurationFast)) {
-                showingAddTargetSheet = true
+                activeSheet = .addTarget
+            }
+        }
+    }
+
+    private func presentTOTPEnrollSheet() {
+        let staged = uiModel.prepareTOTPEnrollment()
+        if reduceMotion {
+            activeSheet = .totpEnroll(staged)
+        } else {
+            withAnimation(.snappy(duration: JanusHostTokens.motionDurationFast)) {
+                activeSheet = .totpEnroll(staged)
             }
         }
     }
@@ -146,6 +235,21 @@ struct HostWorkspaceView: View {
         case .permissions:
             Form {
                 PermissionsSectionContent(uiModel: uiModel)
+            }
+            .formStyle(.grouped)
+        case .tccCleaner:
+            Form {
+                TCCCleanerSectionContent(uiModel: uiModel) { targetSection in
+                    selectedSection = targetSection
+                }
+            }
+            .formStyle(.grouped)
+        case .stepUpAuth:
+            Form {
+                StepUpAuthSectionContent(
+                    uiModel: uiModel,
+                    onRequestEnroll: presentTOTPEnrollSheet
+                )
             }
             .formStyle(.grouped)
         case .service:
@@ -194,6 +298,17 @@ struct HostWorkspaceView: View {
                 }
                 if let readiness = health.readiness {
                     LabeledContent("Session State", value: JanusCopyHelpers.humanizeSessionState(readiness.sessionState))
+                }
+                LabeledContent("Step-Up TOTP") {
+                    JanusStatusPill(
+                        text: health.totpEnrolled ? "Enrolled" : "Not Enrolled",
+                        color: health.totpEnrolled ? .green : .secondary
+                    )
+                }
+                LabeledContent("Elevation Leases") {
+                    Text("\(health.activeElevationLeases) active")
+                        .monospacedDigit()
+                        .foregroundStyle(health.activeElevationLeases > 0 ? Color.orange : Color.secondary)
                 }
             } else {
                 LabeledContent("Status", value: "Initializing")
@@ -508,6 +623,14 @@ private struct PermissionsSectionContent: View {
                 badgeColor: uiModel.postEventGranted ? .green : .secondary,
                 anchor: "Privacy_ListenEvent"
             )
+
+            permissionRow(
+                title: "Full Disk Access (Optional)",
+                subtitle: "Optional read-only scan of user and system TCC databases (SIP-safe).",
+                badgeText: uiModel.fdaGranted ? "Granted" : "Not Granted",
+                badgeColor: uiModel.fdaGranted ? .green : .secondary,
+                anchor: "Privacy_AllFiles"
+            )
         }
     }
 
@@ -616,7 +739,7 @@ private struct JanusAllowlistModeBadge: View {
     }
 }
 
-private struct JanusStatusPill: View {
+struct JanusStatusPill: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     let text: String
     let color: Color
@@ -644,7 +767,7 @@ private struct JanusStatusPill: View {
     }
 }
 
-private struct JanusFeedbackRow: View {
+struct JanusFeedbackRow: View {
     let feedback: HostUIModel.FeedbackMessage
 
     var body: some View {
