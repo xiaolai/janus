@@ -142,6 +142,55 @@ mkdir -p \
 cp -f "${BIN_DIR}/JanusHostApp" "${HOST_APP}/Contents/MacOS/JanusHostApp"
 chmod 755 "${HOST_APP}/Contents/MacOS/JanusHostApp"
 
+HOST_SDK_VER="$(xcrun --sdk macosx --show-sdk-version)"
+echo "Verifying Mach-O LC_BUILD_VERSION on JanusHostApp (host macosx SDK=${HOST_SDK_VER})"
+python3 - "${HOST_APP}/Contents/MacOS/JanusHostApp" "${HOST_SDK_VER}" <<'PY'
+import re
+import subprocess
+import sys
+
+bin_path = sys.argv[1]
+host_sdk = sys.argv[2].strip()
+out = subprocess.check_output(["otool", "-l", bin_path], text=True)
+
+in_build_ver = False
+minos = None
+sdk = None
+for line in out.splitlines():
+    stripped = line.strip()
+    if stripped.startswith("cmd "):
+        if in_build_ver:
+            break
+        in_build_ver = (stripped == "cmd LC_BUILD_VERSION")
+        continue
+    if in_build_ver:
+        m_min = re.match(r"^minos\s+([0-9]+(?:\.[0-9]+)*)$", stripped)
+        if m_min:
+            minos = m_min.group(1)
+        m_sdk = re.match(r"^sdk\s+([0-9]+(?:\.[0-9]+)*)$", stripped)
+        if m_sdk:
+            sdk = m_sdk.group(1)
+
+def ver_tuple(v: str) -> tuple[int, ...]:
+    parts = [int(x) for x in v.split(".")]
+    while len(parts) < 2:
+        parts.append(0)
+    return tuple(parts)
+
+if not minos or not sdk:
+    print(f"error: missing LC_BUILD_VERSION minos/sdk in {bin_path} (minos={minos!r}, sdk={sdk!r})", file=sys.stderr)
+    sys.exit(1)
+
+if ver_tuple(minos) < (26, 0) or ver_tuple(sdk) < (26, 0):
+    print(
+        f"error: JanusHostApp LC_BUILD_VERSION too old: minos={minos}, sdk={sdk} (expected >= 26.0, host_sdk={host_sdk})",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+print(f"LC_BUILD_VERSION OK: minos={minos} sdk={sdk} (host_sdk={host_sdk})")
+PY
+
 ACTOOL_WORK="$(mktemp -d "${TMPDIR:-/tmp}/janus-actool.XXXXXX")"
 xcrun actool \
   --compile "${ACTOOL_WORK}" \
@@ -245,7 +294,7 @@ cat > "${TEST_APP}/Contents/Info.plist" <<PLIST
 	<key>CFBundleVersion</key>
 	<string>${BUILD_VERSION}</string>
 	<key>LSMinimumSystemVersion</key>
-	<string>14.0</string>
+	<string>26.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 </dict>

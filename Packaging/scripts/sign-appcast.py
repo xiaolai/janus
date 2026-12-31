@@ -136,7 +136,7 @@ def validate_app(app_path: Path, generate_keys: Path, account: str) -> dict[str,
     if not POS_INT_RE.fullmatch(bundle_version):
         fail(f"CFBundleVersion must be a positive integer, got {bundle_version_raw!r}")
 
-    min_system = str(plist.get("LSMinimumSystemVersion", "14.0")).strip() or "14.0"
+    min_system = str(plist.get("LSMinimumSystemVersion", "26.0")).strip() or "26.0"
     return {
         "bundleIdentifier": bundle_id,
         "feedUrl": feed_url,

@@ -40,6 +40,7 @@ with (root / "Packaging/Info.plist").open("rb") as fh:
     plist_data = plistlib.load(fh)
 plist_ver = str(plist_data.get("CFBundleShortVersionString", ""))
 bundle_ver = str(plist_data.get("CFBundleVersion", ""))
+min_sys_ver = str(plist_data.get("LSMinimumSystemVersion", ""))
 icon_file = str(plist_data.get("CFBundleIconFile", ""))
 icon_name = str(plist_data.get("CFBundleIconName", ""))
 
@@ -54,6 +55,13 @@ if not (version_txt == swift_ver == plist_ver):
 if not bundle_ver.isdigit() or int(bundle_ver) < 4:
     print(
         f"error: expected CFBundleVersion >= 4 for v0.3.0+, got {bundle_ver!r}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+if min_sys_ver != "26.0":
+    print(
+        f"error: expected LSMinimumSystemVersion == '26.0', got {min_sys_ver!r}",
         file=sys.stderr,
     )
     sys.exit(1)
@@ -102,6 +110,7 @@ if (
     sys.exit(1)
 
 print(f"VERSION parity OK: {version_txt} (build {bundle_ver})")
+print(f"LSMinimumSystemVersion OK: {min_sys_ver}")
 print("Sparkle plist check OK")
 PY
 
@@ -122,8 +131,58 @@ fi
 echo "==> [4/6] Building release binaries"
 swift build -c release ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}
 
-echo "==> [5/6] Checking privilege-boundary linkages (otool -L)"
+echo "==> [5/6] Checking privilege-boundary linkages (otool -L) & Mach-O LC_BUILD_VERSION"
 BIN_DIR="$(swift build -c release ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} --show-bin-path)"
+HOST_BIN_PATH="${BIN_DIR}/JanusHostApp"
+if [[ ! -x "${HOST_BIN_PATH}" ]]; then
+  echo "error: expected release binary missing: ${HOST_BIN_PATH}" >&2
+  exit 1
+fi
+python3 - "${HOST_BIN_PATH}" <<'PY'
+import re
+import subprocess
+import sys
+
+bin_path = sys.argv[1]
+out = subprocess.check_output(["otool", "-l", bin_path], text=True)
+
+in_build_ver = False
+minos = None
+sdk = None
+for line in out.splitlines():
+    stripped = line.strip()
+    if stripped.startswith("cmd "):
+        if in_build_ver:
+            break
+        in_build_ver = (stripped == "cmd LC_BUILD_VERSION")
+        continue
+    if in_build_ver:
+        m_min = re.match(r"^minos\s+([0-9]+(?:\.[0-9]+)*)$", stripped)
+        if m_min:
+            minos = m_min.group(1)
+        m_sdk = re.match(r"^sdk\s+([0-9]+(?:\.[0-9]+)*)$", stripped)
+        if m_sdk:
+            sdk = m_sdk.group(1)
+
+def ver_tuple(v: str) -> tuple[int, ...]:
+    parts = [int(x) for x in v.split(".")]
+    while len(parts) < 2:
+        parts.append(0)
+    return tuple(parts)
+
+if not minos or not sdk:
+    print(f"error: missing LC_BUILD_VERSION minos/sdk in {bin_path}", file=sys.stderr)
+    sys.exit(1)
+
+if ver_tuple(minos) < (26, 0) or ver_tuple(sdk) < (26, 0):
+    print(
+        f"error: JanusHostApp LC_BUILD_VERSION too old: minos={minos}, sdk={sdk} (expected >= 26.0)",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+print(f"JanusHostApp LC_BUILD_VERSION OK: minos={minos} sdk={sdk}")
+PY
 FORBIDDEN_FW_RE='/(Sparkle|AppKit|ApplicationServices|ScreenCaptureKit|OSAKit|CoreGraphics)\.framework/'
 for bin_name in janus janus-mcp janus-launcher; do
   bin_path="${BIN_DIR}/${bin_name}"

@@ -20,14 +20,18 @@ struct AddTargetSheet: View {
     @State private var errorMessage: String?
 
     var body: some View {
-        NavigationStack {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Add Allowlist Target")
+                .font(.headline)
+                .padding(.horizontal, JanusHostTokens.spacingXXL)
+                .padding(.top, JanusHostTokens.spacingXL)
+                .padding(.bottom, JanusHostTokens.spacingSM)
+
             Form {
                 Section("Target Identity") {
                     TextField("Target ID", text: $targetID, prompt: Text("e.g. test_window"))
-                        .textFieldStyle(.roundedBorder)
                         .focused($isTargetIDFocused)
                     TextField("Bundle ID", text: $bundleIdentifier, prompt: Text("e.g. com.example.App"))
-                        .textFieldStyle(.roundedBorder)
                     Text("Target ID allows letters, digits, '.', '_', and '-' (cannot start with '.' or '-').")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -52,7 +56,6 @@ struct AddTargetSheet: View {
                         text: $workspaceRoot,
                         prompt: Text("/path/to/workspace")
                     )
-                    .textFieldStyle(.roundedBorder)
 
                     Toggle("Allow synthetic input", isOn: $allowSyntheticInput)
                     Text("Synthetic input remains additionally gated by hypervisor VM detection or --enable-synthetic-input.")
@@ -69,25 +72,19 @@ struct AddTargetSheet: View {
                 }
             }
             .formStyle(.grouped)
-            .navigationTitle("Add Allowlist Target")
-            .onAppear {
-                isTargetIDFocused = true
+        }
+        .onAppear {
+            isTargetIDFocused = true
+        }
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Cancel") {
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
             }
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
-                        dismiss()
-                    }
-                    .keyboardShortcut(.cancelAction)
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Add Target") {
-                        saveTarget()
-                    }
-                    .adaptiveGlassProminentButton(reduceTransparency: reduceTransparency)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(isFormIncomplete)
-                }
+            ToolbarItem(placement: .confirmationAction) {
+                confirmButton
             }
         }
         .frame(
@@ -96,6 +93,25 @@ struct AddTargetSheet: View {
             minHeight: JanusHostTokens.sheetMinHeight,
             idealHeight: JanusHostTokens.sheetIdealHeight
         )
+    }
+
+    @ViewBuilder
+    private var confirmButton: some View {
+        if reduceTransparency {
+            Button("Add Target") {
+                saveTarget()
+            }
+            .buttonStyle(.borderedProminent)
+            .keyboardShortcut(.defaultAction)
+            .disabled(isFormIncomplete)
+        } else {
+            Button("Add Target") {
+                saveTarget()
+            }
+            .buttonStyle(.glassProminent)
+            .keyboardShortcut(.defaultAction)
+            .disabled(isFormIncomplete)
+        }
     }
 
     private var isFormIncomplete: Bool {

@@ -271,16 +271,11 @@ final class HostUIModel {
         }
     }
 
-    func openSystemSettings(anchor: String) {
-        let rawURL = "x-apple.systempreferences:com.apple.preference.security?\(anchor)"
-        if let url = URL(string: rawURL) {
-            NSWorkspace.shared.open(url)
-        }
+    static func systemSettingsURL(anchor: String) -> URL? {
+        URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)")
     }
 
     func openLoginItemsSettings() {
-        if #available(macOS 13.0, *) {
-            SMAppService.openSystemSettingsLoginItems()
-        }
+        SMAppService.openSystemSettingsLoginItems()
     }
 }

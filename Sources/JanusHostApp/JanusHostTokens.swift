@@ -5,8 +5,8 @@ import Foundation
 /// Keeps all SwiftUI views free of magic numeric literals (`apple-ui-ux` Rule 10).
 enum JanusHostTokens {
     // MARK: - Window & Sheet Dimensions
-    static let windowDefaultWidth: CGFloat = 820
-    static let windowDefaultHeight: CGFloat = 680
+    static let windowDefaultWidth: CGFloat = 860
+    static let windowDefaultHeight: CGFloat = 760
     static let windowMinWidth: CGFloat = 700
     static let windowMinHeight: CGFloat = 560
 
@@ -30,19 +30,14 @@ enum JanusHostTokens {
     static let spacingXL: CGFloat = 16
     static let spacingXXL: CGFloat = 20
 
-    // MARK: - Corner Radii, Strokes & Pills
-    static let badgeCornerRadius: CGFloat = 6
+    // MARK: - Capsule Status Badges
     static let badgePaddingHorizontal: CGFloat = 8
     static let badgePaddingVertical: CGFloat = 3
-    static let bannerCornerRadius: CGFloat = 8
-    static let bannerPadding: CGFloat = 10
-    static let glassStrokeWidth: CGFloat = 1
-    static let legacyStrokeWidth: CGFloat = 0.5
-
-    // MARK: - Opacity, Motion & Refresh
     static let badgeBackgroundOpacity: Double = 0.14
-    static let bannerBackgroundOpacity: Double = 0.10
-    static let legacyStrokeOpacity: Double = 0.5
+    static let badgeReduceTransparencyOpacity: Double = 0.22
+    static let badgeStrokeOpacity: Double = 0.45
+
+    // MARK: - Motion & Refresh
     static let refreshIntervalSeconds: TimeInterval = 2.0
     static let motionDurationFast: Double = 0.18
 }

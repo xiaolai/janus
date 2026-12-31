@@ -29,92 +29,67 @@ enum AgentServiceManager {
     }
 
     static func statusReport() -> StatusReport {
-        if #available(macOS 13.0, *) {
-            let service = SMAppService.agent(plistName: plistName)
-            let mapped = mapStatus(service.status)
-            return StatusReport(
-                status: mapped,
-                requiresApproval: service.status == .requiresApproval,
-                supported: true
-            )
-        }
-        return StatusReport(status: "unsupported", requiresApproval: false, supported: false)
+        let service = SMAppService.agent(plistName: plistName)
+        let mapped = mapStatus(service.status)
+        return StatusReport(
+            status: mapped,
+            requiresApproval: service.status == .requiresApproval,
+            supported: true
+        )
     }
 
     static func register() -> (report: StatusReport, ok: Bool) {
-        if #available(macOS 13.0, *) {
-            let service = SMAppService.agent(plistName: plistName)
-            do {
-                try service.register()
-                let mapped = mapStatus(service.status)
-                return (
-                    StatusReport(
-                        status: mapped,
-                        requiresApproval: service.status == .requiresApproval,
-                        supported: true
-                    ),
-                    true
-                )
-            } catch {
-                let mapped = mapStatus(service.status)
-                return (
-                    StatusReport(
-                        status: mapped,
-                        requiresApproval: service.status == .requiresApproval,
-                        supported: true,
-                        error: error.localizedDescription
-                    ),
-                    false
-                )
-            }
+        let service = SMAppService.agent(plistName: plistName)
+        do {
+            try service.register()
+            let mapped = mapStatus(service.status)
+            return (
+                StatusReport(
+                    status: mapped,
+                    requiresApproval: service.status == .requiresApproval,
+                    supported: true
+                ),
+                true
+            )
+        } catch {
+            let mapped = mapStatus(service.status)
+            return (
+                StatusReport(
+                    status: mapped,
+                    requiresApproval: service.status == .requiresApproval,
+                    supported: true,
+                    error: error.localizedDescription
+                ),
+                false
+            )
         }
-        return (
-            StatusReport(
-                status: "unsupported",
-                requiresApproval: false,
-                supported: false,
-                error: "SMAppService.agent requires macOS 13.0 or newer."
-            ),
-            false
-        )
     }
 
     static func unregister() -> (report: StatusReport, ok: Bool) {
-        if #available(macOS 13.0, *) {
-            let service = SMAppService.agent(plistName: plistName)
-            do {
-                try service.unregister()
-                let mapped = mapStatus(service.status)
-                return (
-                    StatusReport(
-                        status: mapped,
-                        requiresApproval: service.status == .requiresApproval,
-                        supported: true
-                    ),
-                    true
-                )
-            } catch {
-                let mapped = mapStatus(service.status)
-                return (
-                    StatusReport(
-                        status: mapped,
-                        requiresApproval: service.status == .requiresApproval,
-                        supported: true,
-                        error: error.localizedDescription
-                    ),
-                    false
-                )
-            }
+        let service = SMAppService.agent(plistName: plistName)
+        do {
+            try service.unregister()
+            let mapped = mapStatus(service.status)
+            return (
+                StatusReport(
+                    status: mapped,
+                    requiresApproval: service.status == .requiresApproval,
+                    supported: true
+                ),
+                true
+            )
+        } catch {
+            let mapped = mapStatus(service.status)
+            return (
+                StatusReport(
+                    status: mapped,
+                    requiresApproval: service.status == .requiresApproval,
+                    supported: true,
+                    error: error.localizedDescription
+                ),
+                false
+            )
         }
-        return (
-            StatusReport(
-                status: "unsupported",
-                requiresApproval: false,
-                supported: false,
-                error: "SMAppService.agent requires macOS 13.0 or newer."
-            ),
-            false
-        )
     }
 
     static func runAndExit(action: AgentAction) -> Never {
@@ -130,7 +105,6 @@ enum AgentServiceManager {
         emitAndExit(report: outcome.report, ok: outcome.ok)
     }
 
-    @available(macOS 13.0, *)
     private static func mapStatus(_ status: SMAppService.Status) -> String {
         switch status {
         case .notRegistered: return "not_registered"

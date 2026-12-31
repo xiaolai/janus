@@ -14,7 +14,7 @@ final class HostLifecycleController {
         source.setEventHandler {
             runtime?.stop()
             if NSApp != nil {
-                NSApp.terminate(nil)
+                NSApplication.shared.terminate(nil)
             } else {
                 Darwin.exit(0)
             }
@@ -128,7 +128,6 @@ private struct MenuBarLabelView: View {
                 guard openSettingsOnLaunch, !didHandleLaunchOpen else { return }
                 didHandleLaunchOpen = true
                 openWindow(id: "janus-host-status")
-                NSApp.activate(ignoringOtherApps: true)
             }
     }
 }
@@ -152,14 +151,18 @@ private struct MenuBarContentView: View {
             Button("Open Status & Settings…") {
                 uiModel.refresh()
                 openWindow(id: "janus-host-status")
-                NSApp.activate(ignoringOtherApps: true)
             }
             .keyboardShortcut(",", modifiers: .command)
+
+            Button("Refresh Status") {
+                uiModel.refresh()
+            }
+            .keyboardShortcut("r", modifiers: .command)
 
             Button("Reload Policy") {
                 uiModel.reloadPolicy()
             }
-            .keyboardShortcut("r", modifiers: .command)
+            .keyboardShortcut("r", modifiers: [.command, .shift])
 
             Text("LaunchAgent: \(uiModel.launchAgentDisplayStatus)")
         }
@@ -174,7 +177,7 @@ private struct MenuBarContentView: View {
         Section {
             Button("Quit Janus") {
                 runtime?.stop()
-                NSApp.terminate(nil)
+                NSApplication.shared.terminate(nil)
             }
             .keyboardShortcut("q", modifiers: .command)
         }
