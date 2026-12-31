@@ -1,0 +1,34 @@
+# AI tooling: machine-local, written wherever the tools run, never project source. Bare names, not rules anchored to this directory.
+.cc-suite/
+.cc-suite.md
+.codex/
+CLAUDE.md
+.claude/settings.local.json
+
+# SwiftPM & Xcode
+.build/
+.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+Package.resolved
+
+# Build & Release Artifacts
+dist/
+build/
+.wt/
+.legion/
+
+# Local environment & secrets
+.env
+.env.*
+*.pem
+*.key
+
+# macOS & editor files
+.DS_Store
+.AppleDouble
+.LSOverride
+*.swp
+*.swo
+*~
