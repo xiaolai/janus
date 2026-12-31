@@ -1,19 +1,20 @@
-import Combine
 import Foundation
+import Observation
 import Sparkle
 
 @MainActor
-final class JanusUpdaterController: ObservableObject {
-    @Published private(set) var canCheckForUpdates: Bool = false
-    @Published private(set) var automaticallyChecksForUpdates: Bool = false
+@Observable
+final class JanusUpdaterController {
+    private(set) var canCheckForUpdates: Bool = false
+    private(set) var automaticallyChecksForUpdates: Bool = false
 
     let feedURLString: String?
     let isLaunchdManaged: Bool
     let isUpdaterActive: Bool
 
-    private let controller: SPUStandardUpdaterController
-    private var canCheckCancellable: AnyCancellable?
-    private var autoChecksObservation: NSKeyValueObservation?
+    @ObservationIgnored private let controller: SPUStandardUpdaterController
+    @ObservationIgnored private var canCheckObservation: NSKeyValueObservation?
+    @ObservationIgnored private var autoChecksObservation: NSKeyValueObservation?
 
     init(
         environment: [String: String] = ProcessInfo.processInfo.environment,
@@ -35,12 +36,18 @@ final class JanusUpdaterController: ObservableObject {
         self.canCheckForUpdates = controller.updater.canCheckForUpdates
         self.automaticallyChecksForUpdates = controller.updater.automaticallyChecksForUpdates
 
-        self.canCheckCancellable = controller.updater
-            .publisher(for: \.canCheckForUpdates)
-            .receive(on: RunLoop.main)
-            .sink { [weak self] canCheck in
-                self?.canCheckForUpdates = canCheck
+        self.canCheckObservation = controller.updater.observe(
+            \.canCheckForUpdates,
+            options: [.new]
+        ) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let updated = self.controller.updater.canCheckForUpdates
+                if self.canCheckForUpdates != updated {
+                    self.canCheckForUpdates = updated
+                }
             }
+        }
 
         self.autoChecksObservation = controller.updater.observe(
             \.automaticallyChecksForUpdates,

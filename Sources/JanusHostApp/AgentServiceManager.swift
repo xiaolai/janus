@@ -6,7 +6,7 @@ import ServiceManagement
 enum AgentServiceManager {
     static let plistName = "com.lixiaolai.janus.host.plist"
 
-    struct StatusReport: Codable, Sendable {
+    struct StatusReport: Codable, Equatable, Sendable {
         let plistName: String
         let status: String
         let requiresApproval: Bool

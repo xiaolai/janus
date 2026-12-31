@@ -1,5 +1,4 @@
 import AppKit
-import Combine
 import CoreGraphics
 import Foundation
 import JanusCapabilityAX
@@ -7,29 +6,66 @@ import JanusCapabilityCapture
 import JanusHostCore
 import JanusPolicy
 import JanusProtocol
+import Observation
 import ServiceManagement
 
+enum JanusOperationDisplay {
+    struct Choice: Identifiable {
+        let id: String
+        let title: String
+        let defaultEnabled: Bool
+    }
+
+    static let allOperations: [Choice] = [
+        Choice(id: JanusOperation.testWindowTitle, title: "Window Title", defaultEnabled: true),
+        Choice(id: JanusOperation.axTree, title: "Accessibility Tree", defaultEnabled: true),
+        Choice(id: JanusOperation.windowsList, title: "Windows List", defaultEnabled: true),
+        Choice(id: JanusOperation.capture, title: "Screen Capture", defaultEnabled: true),
+        Choice(id: JanusOperation.appleEventsQuery, title: "Apple Events Query", defaultEnabled: false),
+        Choice(id: JanusOperation.workspaceRead, title: "Workspace Read", defaultEnabled: false),
+        Choice(id: JanusOperation.workspaceWrite, title: "Workspace Write", defaultEnabled: false),
+        Choice(id: JanusOperation.workspaceList, title: "Workspace List", defaultEnabled: false),
+        Choice(id: JanusOperation.workspaceStat, title: "Workspace Stat", defaultEnabled: false),
+        Choice(id: JanusOperation.inputSend, title: "Synthetic Input", defaultEnabled: false),
+    ]
+
+    private static let titlesByID: [String: String] = Dictionary(
+        uniqueKeysWithValues: allOperations.map { ($0.id, $0.title) }
+    )
+
+    static func title(for wireOperation: String) -> String {
+        if let mapped = titlesByID[wireOperation] {
+            return mapped
+        }
+        return wireOperation
+            .replacingOccurrences(of: ".", with: " ")
+            .replacingOccurrences(of: "_", with: " ")
+            .capitalized
+    }
+}
+
 @MainActor
-final class HostUIModel: ObservableObject {
+@Observable
+final class HostUIModel {
     struct FeedbackMessage: Equatable {
         let text: String
         let isError: Bool
     }
 
-    let runtime: JanusHostRuntime?
-    let startupError: String?
-    let allowlistPath: String
-    let socketPath: String
-    let auditLogPath: String
+    @ObservationIgnored let runtime: JanusHostRuntime?
+    @ObservationIgnored let startupError: String?
+    @ObservationIgnored let allowlistPath: String
+    @ObservationIgnored let socketPath: String
+    @ObservationIgnored let auditLogPath: String
 
-    @Published private(set) var health: HealthReport?
-    @Published private(set) var allowlistStatus: AllowlistFileStore.FileStatus
-    @Published private(set) var agentReport: AgentServiceManager.StatusReport
-    @Published private(set) var axGranted: Bool
-    @Published private(set) var sckGranted: Bool
-    @Published private(set) var postEventGranted: Bool
-    @Published var policyFeedback: FeedbackMessage?
-    @Published var agentFeedback: FeedbackMessage?
+    private(set) var health: HealthReport?
+    private(set) var allowlistStatus: AllowlistFileStore.FileStatus
+    private(set) var agentReport: AgentServiceManager.StatusReport
+    private(set) var axGranted: Bool
+    private(set) var sckGranted: Bool
+    private(set) var postEventGranted: Bool
+    var policyFeedback: FeedbackMessage?
+    var agentFeedback: FeedbackMessage?
 
     init(runtime: JanusHostRuntime?, startupError: String?, options: DaemonOptions) {
         self.runtime = runtime
@@ -97,11 +133,31 @@ final class HostUIModel: ObservableObject {
 
     func refresh() {
         health = runtime?.buildHealthReport()
-        allowlistStatus = AllowlistFileStore.inspect(at: allowlistPath)
-        agentReport = AgentServiceManager.statusReport()
-        axGranted = AXHelpers.isAccessibilityTrusted()
-        sckGranted = CaptureCapabilityProvider.isScreenCaptureGranted()
-        postEventGranted = CGPreflightPostEventAccess()
+
+        let nextAllowlist = AllowlistFileStore.inspect(at: allowlistPath)
+        if allowlistStatus != nextAllowlist {
+            allowlistStatus = nextAllowlist
+        }
+
+        let nextAgent = AgentServiceManager.statusReport()
+        if agentReport != nextAgent {
+            agentReport = nextAgent
+        }
+
+        let nextAX = AXHelpers.isAccessibilityTrusted()
+        if axGranted != nextAX {
+            axGranted = nextAX
+        }
+
+        let nextSCK = CaptureCapabilityProvider.isScreenCaptureGranted()
+        if sckGranted != nextSCK {
+            sckGranted = nextSCK
+        }
+
+        let nextPostEvent = CGPreflightPostEventAccess()
+        if postEventGranted != nextPostEvent {
+            postEventGranted = nextPostEvent
+        }
     }
 
     func reloadPolicy() {

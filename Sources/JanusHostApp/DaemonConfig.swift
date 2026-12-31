@@ -17,6 +17,56 @@ enum AgentAction: Sendable {
     case unregister
 }
 
+enum JanusSidebarSection: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case overview
+    case allowlist
+    case permissions
+    case service
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .overview:
+            return "Overview"
+        case .allowlist:
+            return "Allowlist"
+        case .permissions:
+            return "Permissions"
+        case .service:
+            return "Service & Updates"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .overview:
+            return "shield.lefthalf.filled"
+        case .allowlist:
+            return "list.bullet.rectangle.portrait"
+        case .permissions:
+            return "hand.raised"
+        case .service:
+            return "gearshape.2"
+        }
+    }
+
+    static func parse(_ raw: String) -> JanusSidebarSection? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "overview":
+            return .overview
+        case "allowlist":
+            return .allowlist
+        case "permissions":
+            return .permissions
+        case "service", "updates", "service-updates":
+            return .service
+        default:
+            return nil
+        }
+    }
+}
+
 struct DaemonOptions: Sendable {
     static let defaultAllowedPeerBundleIDs: Set<String> = [
         "com.lixiaolai.janus.cli",
@@ -26,6 +76,7 @@ struct DaemonOptions: Sendable {
     var daemonOnly: Bool = false
     var openSettings: Bool = false
     var openAddTarget: Bool = false
+    var initialSection: JanusSidebarSection = .overview
     var agentAction: AgentAction? = nil
     var socketPath: String = JanusSocketPath.defaultPath
     var allowlistPath: String = JanusSocketPath.defaultAllowlistPath
@@ -38,6 +89,7 @@ struct DaemonOptions: Sendable {
         var opts = DaemonOptions()
         var customBundles: Set<String> = []
         var sawCustomBundle = false
+        var sawExplicitSection = false
         var i = 1
         while i < arguments.count {
             let arg = arguments[i]
@@ -46,9 +98,21 @@ struct DaemonOptions: Sendable {
                 opts.daemonOnly = true
             case "--open-settings":
                 opts.openSettings = true
+            case "--section":
+                if i + 1 < arguments.count {
+                    if let parsed = JanusSidebarSection.parse(arguments[i + 1]) {
+                        opts.initialSection = parsed
+                        sawExplicitSection = true
+                    }
+                    opts.openSettings = true
+                    i += 1
+                }
             case "--open-add-target":
                 opts.openSettings = true
                 opts.openAddTarget = true
+                if !sawExplicitSection {
+                    opts.initialSection = .allowlist
+                }
             case "--agent-status":
                 opts.agentAction = .status
             case "--register-agent":

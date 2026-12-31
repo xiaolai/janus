@@ -44,8 +44,8 @@ struct JanusHostApp: App {
     private let startupError: String?
     private let options: DaemonOptions
     private let lifecycleController: HostLifecycleController
-    @StateObject private var updaterController: JanusUpdaterController
-    @StateObject private var uiModel: HostUIModel
+    @State private var updaterController: JanusUpdaterController
+    @State private var uiModel: HostUIModel
 
     init() {
         let parsedOptions = DaemonOptions.parse(arguments: CommandLine.arguments)
@@ -71,9 +71,9 @@ struct JanusHostApp: App {
         self.runtime = builtRuntime
         self.startupError = builtError
         self.lifecycleController = HostLifecycleController(runtime: builtRuntime)
-        _updaterController = StateObject(wrappedValue: JanusUpdaterController())
-        _uiModel = StateObject(
-            wrappedValue: HostUIModel(
+        _updaterController = State(initialValue: JanusUpdaterController())
+        _uiModel = State(
+            initialValue: HostUIModel(
                 runtime: builtRuntime,
                 startupError: builtError,
                 options: parsedOptions
@@ -94,12 +94,15 @@ struct JanusHostApp: App {
         .menuBarExtraStyle(.menu)
 
         Window("Janus Host", id: "janus-host-status") {
-            SettingsView(
+            HostWorkspaceView(
                 uiModel: uiModel,
                 updaterController: updaterController,
+                initialSection: options.initialSection,
                 initialShowAddTarget: options.openAddTarget
             )
         }
+        .windowToolbarStyle(.unified)
+        .windowResizability(.contentMinSize)
         .defaultSize(
             width: JanusHostTokens.windowDefaultWidth,
             height: JanusHostTokens.windowDefaultHeight
@@ -108,8 +111,7 @@ struct JanusHostApp: App {
         Settings {
             SettingsView(
                 uiModel: uiModel,
-                updaterController: updaterController,
-                initialShowAddTarget: false
+                updaterController: updaterController
             )
         }
     }
@@ -134,43 +136,47 @@ private struct MenuBarLabelView: View {
 private struct MenuBarContentView: View {
     @Environment(\.openWindow) private var openWindow
     let runtime: JanusHostRuntime?
-    @ObservedObject var uiModel: HostUIModel
-    @ObservedObject var updaterController: JanusUpdaterController
+    let uiModel: HostUIModel
+    let updaterController: JanusUpdaterController
 
     var body: some View {
-        Text(uiModel.menuBarStatusText)
+        Section {
+            Text(uiModel.menuBarStatusText)
 
-        if let feedback = uiModel.policyFeedback, feedback.isError {
-            Text("Policy Error: \(feedback.text)")
+            if let feedback = uiModel.policyFeedback, feedback.isError {
+                Text("Policy Error: \(feedback.text)")
+            }
         }
 
-        Divider()
+        Section {
+            Button("Open Status & Settings…") {
+                uiModel.refresh()
+                openWindow(id: "janus-host-status")
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            .keyboardShortcut(",", modifiers: .command)
 
-        Button("Open Status & Settings…") {
-            uiModel.refresh()
-            openWindow(id: "janus-host-status")
-            NSApp.activate(ignoringOtherApps: true)
+            Button("Reload Policy") {
+                uiModel.reloadPolicy()
+            }
+            .keyboardShortcut("r", modifiers: .command)
+
+            Text("LaunchAgent: \(uiModel.launchAgentDisplayStatus)")
         }
 
-        Button("Reload Policy") {
-            uiModel.reloadPolicy()
+        Section {
+            Button("Check for Updates…") {
+                updaterController.checkForUpdates()
+            }
+            .disabled(!updaterController.canCheckForUpdates)
         }
 
-        Text("LaunchAgent: \(uiModel.launchAgentDisplayStatus)")
-
-        Divider()
-
-        Button("Check for Updates…") {
-            updaterController.checkForUpdates()
+        Section {
+            Button("Quit Janus") {
+                runtime?.stop()
+                NSApp.terminate(nil)
+            }
+            .keyboardShortcut("q", modifiers: .command)
         }
-        .disabled(!updaterController.canCheckForUpdates)
-
-        Divider()
-
-        Button("Quit Janus") {
-            runtime?.stop()
-            NSApp.terminate(nil)
-        }
-        .keyboardShortcut("q")
     }
 }

@@ -47,6 +47,7 @@ VERSION_FILE="${REPO_ROOT}/VERSION"
 ENTITLEMENTS="${REPO_ROOT}/Packaging/JanusHost.entitlements"
 HOST_PLIST="${REPO_ROOT}/Packaging/Info.plist"
 HOST_ICON="${REPO_ROOT}/Packaging/Resources/JanusHost.icns"
+HOST_ICON_BUNDLE="${REPO_ROOT}/Packaging/Resources/JanusHost.icon"
 HOST_LAUNCHAGENT_PLIST="${REPO_ROOT}/Packaging/launchd/com.lixiaolai.janus.host.plist"
 
 if [[ ! -f "${VERSION_FILE}" ]]; then
@@ -59,7 +60,7 @@ if [[ -z "${JANUS_VERSION}" ]]; then
   exit 1
 fi
 
-for required in "${HOST_PLIST}" "${HOST_ICON}" "${ENTITLEMENTS}" "${HOST_LAUNCHAGENT_PLIST}"; do
+for required in "${HOST_PLIST}" "${HOST_ICON}" "${HOST_ICON_BUNDLE}/icon.json" "${ENTITLEMENTS}" "${HOST_LAUNCHAGENT_PLIST}"; do
   if [[ ! -f "${required}" ]]; then
     echo "error: missing ${required}" >&2
     exit 1
@@ -136,8 +137,31 @@ mkdir -p \
 
 cp -f "${BIN_DIR}/JanusHostApp" "${HOST_APP}/Contents/MacOS/JanusHostApp"
 chmod 755 "${HOST_APP}/Contents/MacOS/JanusHostApp"
+
+ACTOOL_WORK="$(mktemp -d "${TMPDIR:-/tmp}/janus-actool.XXXXXX")"
+xcrun actool \
+  --compile "${ACTOOL_WORK}" \
+  --platform macosx \
+  --minimum-deployment-target 26.0 \
+  --app-icon JanusHost \
+  --output-partial-info-plist "${ACTOOL_WORK}/partial.plist" \
+  --include-all-app-icons \
+  "${HOST_ICON_BUNDLE}" >/dev/null
+if [[ ! -s "${ACTOOL_WORK}/Assets.car" ]]; then
+  echo "error: actool failed to produce Assets.car from ${HOST_ICON_BUNDLE}" >&2
+  rm -rf "${ACTOOL_WORK}"
+  exit 1
+fi
+cp -f "${ACTOOL_WORK}/Assets.car" "${HOST_APP}/Contents/Resources/Assets.car"
+chmod 644 "${HOST_APP}/Contents/Resources/Assets.car"
+rm -rf "${ACTOOL_WORK}"
+
 cp -f "${HOST_ICON}" "${HOST_APP}/Contents/Resources/JanusHost.icns"
 chmod 644 "${HOST_APP}/Contents/Resources/JanusHost.icns"
+if [[ ! -s "${HOST_APP}/Contents/Resources/JanusHost.icns" ]]; then
+  echo "error: missing non-empty JanusHost.icns in app bundle" >&2
+  exit 1
+fi
 cp -f "${HOST_PLIST}" "${HOST_APP}/Contents/Info.plist"
 python3 - "${HOST_APP}/Contents/Info.plist" "${JANUS_VERSION}" <<'PY'
 import pathlib

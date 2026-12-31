@@ -4,32 +4,16 @@ import JanusProtocol
 import SwiftUI
 
 struct AddTargetSheet: View {
-    struct OperationChoice: Identifiable {
-        let id: String
-        let title: String
-        let defaultEnabled: Bool
-    }
-
-    static let availableOperations: [OperationChoice] = [
-        OperationChoice(id: JanusOperation.testWindowTitle, title: "Window Title", defaultEnabled: true),
-        OperationChoice(id: JanusOperation.axTree, title: "Accessibility Tree", defaultEnabled: true),
-        OperationChoice(id: JanusOperation.windowsList, title: "Windows List", defaultEnabled: true),
-        OperationChoice(id: JanusOperation.capture, title: "Screen Capture", defaultEnabled: true),
-        OperationChoice(id: JanusOperation.appleEventsQuery, title: "Apple Events Query", defaultEnabled: false),
-        OperationChoice(id: JanusOperation.workspaceRead, title: "Workspace Read", defaultEnabled: false),
-        OperationChoice(id: JanusOperation.workspaceWrite, title: "Workspace Write", defaultEnabled: false),
-        OperationChoice(id: JanusOperation.workspaceList, title: "Workspace List", defaultEnabled: false),
-        OperationChoice(id: JanusOperation.workspaceStat, title: "Workspace Stat", defaultEnabled: false),
-        OperationChoice(id: JanusOperation.inputSend, title: "Synthetic Input", defaultEnabled: false),
-    ]
-
     @Environment(\.dismiss) private var dismiss
-    @ObservedObject var uiModel: HostUIModel
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
+    let uiModel: HostUIModel
+
+    @FocusState private var isTargetIDFocused: Bool
     @State private var targetID: String = ""
     @State private var bundleIdentifier: String = ""
     @State private var selectedOperations: Set<String> = Set(
-        AddTargetSheet.availableOperations.filter(\.defaultEnabled).map(\.id)
+        JanusOperationDisplay.allOperations.filter(\.defaultEnabled).map(\.id)
     )
     @State private var workspaceRoot: String = ""
     @State private var allowSyntheticInput: Bool = false
@@ -41,6 +25,7 @@ struct AddTargetSheet: View {
                 Section("Target Identity") {
                     TextField("Target ID", text: $targetID, prompt: Text("e.g. test_window"))
                         .textFieldStyle(.roundedBorder)
+                        .focused($isTargetIDFocused)
                     TextField("Bundle ID", text: $bundleIdentifier, prompt: Text("e.g. com.example.App"))
                         .textFieldStyle(.roundedBorder)
                     Text("Target ID allows letters, digits, '.', '_', and '-' (cannot start with '.' or '-').")
@@ -49,7 +34,7 @@ struct AddTargetSheet: View {
                 }
 
                 Section("Allowed Operations") {
-                    ForEach(Self.availableOperations) { op in
+                    ForEach(JanusOperationDisplay.allOperations) { op in
                         Toggle(isOn: operationBinding(for: op.id)) {
                             VStack(alignment: .leading, spacing: JanusHostTokens.spacingXS) {
                                 Text(op.title)
@@ -85,20 +70,32 @@ struct AddTargetSheet: View {
             }
             .formStyle(.grouped)
             .navigationTitle("Add Allowlist Target")
+            .onAppear {
+                isTargetIDFocused = true
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
                         dismiss()
                     }
+                    .keyboardShortcut(.cancelAction)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Add Target") {
                         saveTarget()
                     }
+                    .adaptiveGlassProminentButton(reduceTransparency: reduceTransparency)
+                    .keyboardShortcut(.defaultAction)
                     .disabled(isFormIncomplete)
                 }
             }
         }
+        .frame(
+            minWidth: JanusHostTokens.sheetMinWidth,
+            idealWidth: JanusHostTokens.sheetIdealWidth,
+            minHeight: JanusHostTokens.sheetMinHeight,
+            idealHeight: JanusHostTokens.sheetIdealHeight
+        )
     }
 
     private var isFormIncomplete: Bool {
@@ -134,7 +131,7 @@ struct AddTargetSheet: View {
             return
         }
 
-        var orderedOps = Self.availableOperations
+        var orderedOps = JanusOperationDisplay.allOperations
             .map(\.id)
             .filter { selectedOperations.contains($0) }
         if allowSyntheticInput && !orderedOps.contains(JanusOperation.inputSend) {

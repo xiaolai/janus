@@ -1,76 +1,162 @@
-import Combine
 import Foundation
 import JanusHostCore
 import JanusPolicy
 import JanusProtocol
 import SwiftUI
 
-struct SettingsView: View {
-    @ObservedObject var uiModel: HostUIModel
-    @ObservedObject var updaterController: JanusUpdaterController
+struct HostWorkspaceView: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let uiModel: HostUIModel
+    let updaterController: JanusUpdaterController
+    let initialSection: JanusSidebarSection
     let initialShowAddTarget: Bool
 
+    @State private var selectedSection: JanusSidebarSection?
     @State private var showingAddTargetSheet = false
-    @State private var appliedInitialSheet = false
-
-    private let refreshTimer = Timer.publish(
-        every: JanusHostTokens.refreshIntervalSeconds,
-        on: .main,
-        in: .common
-    ).autoconnect()
+    @State private var appliedInitialState = false
 
     init(
         uiModel: HostUIModel,
         updaterController: JanusUpdaterController,
+        initialSection: JanusSidebarSection = .overview,
         initialShowAddTarget: Bool = false
     ) {
         self.uiModel = uiModel
         self.updaterController = updaterController
+        self.initialSection = initialSection
         self.initialShowAddTarget = initialShowAddTarget
+        _selectedSection = State(initialValue: initialSection)
+    }
+
+    private var activeSection: JanusSidebarSection {
+        selectedSection ?? .overview
     }
 
     var body: some View {
-        Form {
-            hostStatusSection
-            allowlistSection
-            permissionsSection
-            backgroundServiceSection
-            updatesSection
-            capabilitiesSection
+        NavigationSplitView {
+            List(JanusSidebarSection.allCases, selection: $selectedSection) { section in
+                Label(section.title, systemImage: section.systemImage)
+                    .tag(section)
+            }
+            .navigationSplitViewColumnWidth(
+                min: JanusHostTokens.sidebarMinWidth,
+                ideal: JanusHostTokens.sidebarIdealWidth,
+                max: JanusHostTokens.sidebarMaxWidth
+            )
+        } detail: {
+            detailForm(for: activeSection)
+                .navigationTitle(activeSection.title)
+                .toolbar {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button {
+                            uiModel.refresh()
+                        } label: {
+                            Label("Refresh Status", systemImage: "arrow.clockwise")
+                        }
+                        .keyboardShortcut("r", modifiers: .command)
+                        .accessibilityLabel("Refresh Status")
+                    }
+
+                    ToolbarItem(placement: .primaryAction) {
+                        Button {
+                            uiModel.reloadPolicy()
+                        } label: {
+                            Label("Reload Policy", systemImage: "arrow.triangle.2.circlepath")
+                        }
+                        .keyboardShortcut("r", modifiers: [.command, .shift])
+                        .accessibilityLabel("Reload Policy")
+                    }
+
+                    if #available(macOS 26, *) {
+                        ToolbarSpacer(.fixed, placement: .primaryAction)
+                    }
+
+                    ToolbarItem(placement: .primaryAction) {
+                        Button {
+                            presentAddTargetSheet()
+                        } label: {
+                            Label("Add Target…", systemImage: "plus")
+                        }
+                        .adaptiveGlassProminentButton(reduceTransparency: reduceTransparency)
+                        .keyboardShortcut("n", modifiers: .command)
+                        .accessibilityLabel("Add Target")
+                    }
+                }
         }
-        .formStyle(.grouped)
+        .background(
+            LiveRefreshTicker(
+                uiModel: uiModel,
+                isPaused: showingAddTargetSheet
+            )
+        )
         .frame(
             minWidth: JanusHostTokens.windowMinWidth,
             minHeight: JanusHostTokens.windowMinHeight
         )
         .onAppear {
             uiModel.refresh()
-            if initialShowAddTarget && !appliedInitialSheet {
-                appliedInitialSheet = true
-                showingAddTargetSheet = true
+            if !appliedInitialState {
+                appliedInitialState = true
+                selectedSection = initialSection
+                if initialShowAddTarget {
+                    presentAddTargetSheet()
+                }
             }
-        }
-        .onReceive(refreshTimer) { _ in
-            uiModel.refresh()
         }
         .sheet(isPresented: $showingAddTargetSheet) {
             AddTargetSheet(uiModel: uiModel)
-                .frame(
-                    minWidth: JanusHostTokens.sheetMinWidth,
-                    idealWidth: JanusHostTokens.sheetIdealWidth,
-                    minHeight: JanusHostTokens.sheetMinHeight,
-                    idealHeight: JanusHostTokens.sheetIdealHeight
-                )
         }
     }
 
-    // MARK: - Sections
+    private func presentAddTargetSheet() {
+        if reduceMotion {
+            showingAddTargetSheet = true
+        } else {
+            withAnimation(.snappy(duration: JanusHostTokens.motionDurationFast)) {
+                showingAddTargetSheet = true
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func detailForm(for section: JanusSidebarSection) -> some View {
+        switch section {
+        case .overview:
+            Form {
+                hostStatusSection
+                policySummarySection
+                capabilitiesSection
+            }
+            .formStyle(.grouped)
+        case .allowlist:
+            Form {
+                allowlistConfigSection
+                configuredTargetsSection
+            }
+            .formStyle(.grouped)
+        case .permissions:
+            Form {
+                PermissionsSectionContent(uiModel: uiModel)
+            }
+            .formStyle(.grouped)
+        case .service:
+            Form {
+                backgroundServiceSection
+                UpdatesSectionContent(updaterController: updaterController)
+            }
+            .formStyle(.grouped)
+        }
+    }
+
+    // MARK: - Overview Sections
 
     private var hostStatusSection: some View {
         Section("Host Status") {
             if let startupError = uiModel.startupError {
                 LabeledContent("State") {
-                    statusPill("Startup Error", color: .red)
+                    JanusStatusPill(text: "Startup Error", color: .red)
                 }
                 Text(startupError)
                     .font(.caption)
@@ -78,8 +164,8 @@ struct SettingsView: View {
                     .textSelection(.enabled)
             } else if let health = uiModel.health {
                 LabeledContent("Status") {
-                    statusPill(
-                        health.status == "ok" ? "Running" : "Degraded",
+                    JanusStatusPill(
+                        text: health.status == "ok" ? "Running" : "Degraded",
                         color: health.status == "ok" ? .green : .orange
                     )
                 }
@@ -100,22 +186,61 @@ struct SettingsView: View {
                         .foregroundStyle(health.openBreakers.isEmpty ? Color.secondary : Color.orange)
                 }
                 if let readiness = health.readiness {
-                    LabeledContent("Session State", value: humanizeSessionState(readiness.sessionState))
+                    LabeledContent("Session State", value: JanusCopyHelpers.humanizeSessionState(readiness.sessionState))
                 }
             } else {
                 LabeledContent("Status", value: "Initializing")
             }
+        }
+    }
 
-            HStack {
-                Spacer()
-                Button("Refresh Status") {
-                    uiModel.refresh()
+    private var policySummarySection: some View {
+        Section("Policy Summary") {
+            LabeledContent("Policy Version") {
+                Text(uiModel.activePolicyVersion)
+                    .font(.callout.monospaced())
+            }
+            LabeledContent("Configured Targets") {
+                Text("\(uiModel.activeTargets.count)")
+                    .monospacedDigit()
+            }
+            LabeledContent("File Mode") {
+                JanusAllowlistModeBadge(status: uiModel.allowlistStatus)
+            }
+            LabeledContent("Allowlist Path") {
+                Text(uiModel.allowlistPath)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.trailing)
+                    .textSelection(.enabled)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var capabilitiesSection: some View {
+        if let capabilities = uiModel.health?.readiness?.capabilities, !capabilities.isEmpty {
+            Section("Capabilities") {
+                ForEach(capabilities, id: \.name) { cap in
+                    LabeledContent {
+                        Text(JanusCopyHelpers.humanizeCapabilityStatus(cap.status))
+                            .foregroundStyle(JanusCopyHelpers.capabilityColor(cap.status))
+                    } label: {
+                        VStack(alignment: .leading, spacing: JanusHostTokens.spacingXS) {
+                            Text(JanusOperationDisplay.title(for: cap.name))
+                            Text(cap.name)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
             }
         }
     }
 
-    private var allowlistSection: some View {
+    // MARK: - Allowlist Sections
+
+    private var allowlistConfigSection: some View {
         Section("Allowlist & Policy") {
             LabeledContent("Allowlist Path") {
                 Text(uiModel.allowlistPath)
@@ -136,7 +261,7 @@ struct SettingsView: View {
             }
 
             LabeledContent("File Mode") {
-                allowlistModeBadge
+                JanusAllowlistModeBadge(status: uiModel.allowlistStatus)
             }
 
             if let loadError = uiModel.allowlistStatus.loadError {
@@ -145,44 +270,57 @@ struct SettingsView: View {
                     .foregroundStyle(.red)
             }
 
-            VStack(alignment: .leading, spacing: JanusHostTokens.spacingMD) {
+            ViewThatFits(in: .horizontal) {
                 HStack(spacing: JanusHostTokens.spacingMD) {
-                    Button("Create Starter Allowlist (0600)") {
-                        uiModel.createStarterAllowlist()
-                    }
-                    .disabled(uiModel.allowlistStatus.exists)
-
-                    Button("Add Target…") {
-                        showingAddTargetSheet = true
-                    }
-                    .buttonStyle(.borderedProminent)
+                    allowlistActionButtons
                 }
-
-                HStack(spacing: JanusHostTokens.spacingMD) {
-                    Button("Reload Policy") {
-                        uiModel.reloadPolicy()
-                    }
-
-                    Button("Reveal in Finder") {
-                        uiModel.revealAllowlistInFinder()
-                    }
+                VStack(alignment: .leading, spacing: JanusHostTokens.spacingMD) {
+                    allowlistActionButtons
                 }
             }
             .padding(.vertical, JanusHostTokens.spacingXS)
 
             if let feedback = uiModel.policyFeedback {
-                feedbackBanner(feedback)
+                JanusFeedbackBanner(feedback: feedback)
             }
+        }
+    }
 
+    @ViewBuilder
+    private var allowlistActionButtons: some View {
+        Button("Create Starter Allowlist (0600)") {
+            uiModel.createStarterAllowlist()
+        }
+        .disabled(uiModel.allowlistStatus.exists)
+
+        Button("Add Target…") {
+            presentAddTargetSheet()
+        }
+        .adaptiveGlassProminentButton(reduceTransparency: reduceTransparency)
+
+        Button("Reload Policy") {
+            uiModel.reloadPolicy()
+        }
+
+        Button("Reveal in Finder") {
+            uiModel.revealAllowlistInFinder()
+        }
+    }
+
+    private var configuredTargetsSection: some View {
+        Section("Configured Targets") {
             if uiModel.activeTargets.isEmpty {
-                VStack(alignment: .leading, spacing: JanusHostTokens.spacingXS) {
-                    Text("No allowlisted targets configured (fail-closed).")
-                        .font(.callout.weight(.medium))
-                    Text("Create a 0600 starter allowlist or add a target app to authorize scoped capabilities.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                ContentUnavailableView {
+                    Label("No Allowlisted Targets", systemImage: "shield.slash")
+                } description: {
+                    Text("Janus runs fail-closed until you create a 0600 starter allowlist or add an authorized target app.")
+                } actions: {
+                    Button("Add Target…") {
+                        presentAddTargetSheet()
+                    }
+                    .adaptiveGlassProminentButton(reduceTransparency: reduceTransparency)
                 }
-                .padding(.vertical, JanusHostTokens.spacingXS)
+                .padding(.vertical, JanusHostTokens.spacingMD)
             } else {
                 ForEach(uiModel.activeTargets, id: \.id) { target in
                     targetRow(target)
@@ -191,7 +329,175 @@ struct SettingsView: View {
         }
     }
 
-    private var permissionsSection: some View {
+    private func targetRow(_ target: AllowlistTarget) -> some View {
+        VStack(alignment: .leading, spacing: JanusHostTokens.spacingXS) {
+            HStack {
+                Text(target.id)
+                    .font(.headline)
+                Spacer()
+                if target.allowSyntheticInput == true {
+                    JanusStatusPill(text: "Synthetic Input", color: .orange)
+                }
+            }
+
+            Text(target.bundleIdentifier)
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+
+            Text("Operations: \(target.allowedOperations.map(JanusOperationDisplay.title(for:)).joined(separator: ", "))")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+
+            if let roots = target.workspaceRoots, !roots.isEmpty {
+                Text("Roots: \(roots.joined(separator: ", "))")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, JanusHostTokens.spacingXS)
+        .accessibilityElement(children: .combine)
+    }
+
+    // MARK: - Service Section
+
+    private var backgroundServiceSection: some View {
+        Section("Background Service (SMAppService)") {
+            LabeledContent("LaunchAgent Status") {
+                JanusStatusPill(
+                    text: uiModel.launchAgentDisplayStatus,
+                    color: JanusCopyHelpers.agentStatusColor(for: uiModel.agentReport.status)
+                )
+            }
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: JanusHostTokens.spacingMD) {
+                    serviceActionButtons
+                }
+                VStack(alignment: .leading, spacing: JanusHostTokens.spacingMD) {
+                    serviceActionButtons
+                }
+            }
+            .padding(.vertical, JanusHostTokens.spacingXS)
+
+            if let feedback = uiModel.agentFeedback {
+                JanusFeedbackBanner(feedback: feedback)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var serviceActionButtons: some View {
+        Button("Register") {
+            uiModel.registerAgent()
+        }
+        Button("Unregister") {
+            uiModel.unregisterAgent()
+        }
+        Spacer()
+        Button("Open Login Items Settings") {
+            uiModel.openLoginItemsSettings()
+        }
+    }
+}
+
+// MARK: - Compact Tabbed Settings Scene
+
+struct SettingsView: View {
+    let uiModel: HostUIModel
+    let updaterController: JanusUpdaterController
+
+    var body: some View {
+        TabView {
+            Form {
+                Section("Host & Policy") {
+                    LabeledContent("Host Status") {
+                        Text(uiModel.menuBarStatusText)
+                            .foregroundStyle(uiModel.startupError == nil ? Color.primary : Color.red)
+                    }
+                    LabeledContent("Policy Version") {
+                        Text(uiModel.activePolicyVersion)
+                            .font(.callout.monospaced())
+                    }
+                    LabeledContent("LaunchAgent") {
+                        JanusStatusPill(
+                            text: uiModel.launchAgentDisplayStatus,
+                            color: JanusCopyHelpers.agentStatusColor(for: uiModel.agentReport.status)
+                        )
+                    }
+                    LabeledContent("Allowlist Path") {
+                        Text(uiModel.allowlistPath)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.trailing)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+            .formStyle(.grouped)
+            .tabItem {
+                Label("General", systemImage: "gearshape")
+            }
+
+            Form {
+                PermissionsSectionContent(uiModel: uiModel)
+            }
+            .formStyle(.grouped)
+            .tabItem {
+                Label("Permissions", systemImage: "hand.raised")
+            }
+
+            Form {
+                UpdatesSectionContent(updaterController: updaterController)
+            }
+            .formStyle(.grouped)
+            .tabItem {
+                Label("Updates", systemImage: "arrow.triangle.2.circlepath")
+            }
+        }
+        .frame(
+            width: JanusHostTokens.settingsCompactWidth,
+            height: JanusHostTokens.settingsCompactHeight
+        )
+        .onAppear {
+            uiModel.refresh()
+        }
+    }
+}
+
+// MARK: - Isolated 2s Leaf Refresh Ticker
+
+private struct LiveRefreshTicker: View {
+    let uiModel: HostUIModel
+    let isPaused: Bool
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: JanusHostTokens.refreshIntervalSeconds)) { context in
+            Color.clear
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+                .onChange(of: context.date) { _, _ in
+                    guard !isPaused else { return }
+                    uiModel.refresh()
+                }
+        }
+    }
+}
+
+// MARK: - Shared Sections & Components
+
+private struct PermissionsSectionContent: View {
+    let uiModel: HostUIModel
+
+    private var automationBadgeText: String {
+        let raw = uiModel.health?.readiness?.permissions["AppleEvents"] ?? "per_target"
+        return raw == "per_target" ? "Per-Target" : JanusCopyHelpers.humanizeCapabilityStatus(raw)
+    }
+
+    private var postEventBadgeText: String {
+        uiModel.postEventGranted ? "Granted" : "Required"
+    }
+
+    var body: some View {
         Section("System Permissions") {
             permissionRow(
                 title: "Accessibility",
@@ -203,14 +509,14 @@ struct SettingsView: View {
 
             permissionRow(
                 title: "Screen Recording",
-                subtitle: "Quit & relaunch after granting",
+                subtitle: "Quit and relaunch after granting.",
                 badgeText: uiModel.sckGranted ? "Granted" : "Required",
                 badgeColor: uiModel.sckGranted ? .green : .orange,
                 anchor: "Privacy_ScreenCapture"
             )
 
             permissionRow(
-                title: "Automation (per-target)",
+                title: "Automation (Per-Target)",
                 subtitle: "Checked per target bundle on Apple Events queries.",
                 badgeText: automationBadgeText,
                 badgeColor: .secondary,
@@ -227,33 +533,55 @@ struct SettingsView: View {
         }
     }
 
-    private var backgroundServiceSection: some View {
-        Section("Background Service (SMAppService)") {
-            LabeledContent("LaunchAgent Status") {
-                statusPill(uiModel.launchAgentDisplayStatus, color: agentStatusColor)
-            }
-
-            HStack(spacing: JanusHostTokens.spacingMD) {
-                Button("Register") {
-                    uiModel.registerAgent()
-                }
-                Button("Unregister") {
-                    uiModel.unregisterAgent()
-                }
+    private func permissionRow(
+        title: String,
+        subtitle: String,
+        badgeText: String,
+        badgeColor: Color,
+        anchor: String
+    ) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: JanusHostTokens.spacingLG) {
+                permissionLabel(title: title, subtitle: subtitle, badgeText: badgeText, badgeColor: badgeColor)
                 Spacer()
-                Button("Open Login Items Settings") {
-                    uiModel.openLoginItemsSettings()
+                Button("Open System Settings…") {
+                    uiModel.openSystemSettings(anchor: anchor)
                 }
             }
-            .padding(.vertical, JanusHostTokens.spacingXS)
-
-            if let feedback = uiModel.agentFeedback {
-                feedbackBanner(feedback)
+            VStack(alignment: .leading, spacing: JanusHostTokens.spacingMD) {
+                permissionLabel(title: title, subtitle: subtitle, badgeText: badgeText, badgeColor: badgeColor)
+                Button("Open System Settings…") {
+                    uiModel.openSystemSettings(anchor: anchor)
+                }
             }
         }
+        .padding(.vertical, JanusHostTokens.spacingXS)
     }
 
-    private var updatesSection: some View {
+    private func permissionLabel(
+        title: String,
+        subtitle: String,
+        badgeText: String,
+        badgeColor: Color
+    ) -> some View {
+        VStack(alignment: .leading, spacing: JanusHostTokens.spacingXS) {
+            HStack(spacing: JanusHostTokens.spacingMD) {
+                Text(title)
+                    .font(.body)
+                JanusStatusPill(text: badgeText, color: badgeColor)
+            }
+            Text(subtitle)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct UpdatesSectionContent: View {
+    let updaterController: JanusUpdaterController
+
+    var body: some View {
         Section("Updates") {
             LabeledContent("Version") {
                 Text(JanusVersion.current)
@@ -285,117 +613,28 @@ struct SettingsView: View {
             .disabled(!updaterController.canCheckForUpdates)
         }
     }
+}
 
-    @ViewBuilder
-    private var capabilitiesSection: some View {
-        if let capabilities = uiModel.health?.readiness?.capabilities, !capabilities.isEmpty {
-            Section("Capabilities") {
-                ForEach(capabilities, id: \.name) { cap in
-                    LabeledContent(cap.name) {
-                        Text(humanizeCapabilityStatus(cap.status))
-                            .foregroundStyle(capabilityColor(cap.status))
-                    }
-                }
-            }
-        }
-    }
+private struct JanusAllowlistModeBadge: View {
+    let status: AllowlistFileStore.FileStatus
 
-    // MARK: - Helpers
-
-    private var allowlistModeBadge: some View {
-        let status = uiModel.allowlistStatus
+    var body: some View {
         if !status.exists {
-            return statusPill("Not Created", color: .secondary)
-        }
-        if status.isSymlink {
-            return statusPill("Symlink Forbidden", color: .red)
-        }
-        let label = status.modeString ?? "Unknown"
-        return statusPill(label, color: status.isModeValid ? .green : .red)
-    }
-
-    private var automationBadgeText: String {
-        let raw = uiModel.health?.readiness?.permissions["AppleEvents"] ?? "per_target"
-        return raw == "per_target" ? "per-target" : humanizeCapabilityStatus(raw)
-    }
-
-    private var postEventBadgeText: String {
-        if uiModel.postEventGranted {
-            return "Granted"
-        }
-        return "Required"
-    }
-
-    private var agentStatusColor: Color {
-        switch uiModel.agentReport.status {
-        case "enabled":
-            return .green
-        case "requires_approval":
-            return .orange
-        case "not_registered", "not_found":
-            return .secondary
-        default:
-            return .red
+            JanusStatusPill(text: "Not Created", color: .secondary)
+        } else if status.isSymlink {
+            JanusStatusPill(text: "Symlink Forbidden", color: .red)
+        } else {
+            let label = status.modeString ?? "Unknown"
+            JanusStatusPill(text: label, color: status.isModeValid ? .green : .red)
         }
     }
+}
 
-    private func targetRow(_ target: AllowlistTarget) -> some View {
-        VStack(alignment: .leading, spacing: JanusHostTokens.spacingXS) {
-            HStack {
-                Text(target.id)
-                    .font(.headline)
-                Spacer()
-                if target.allowSyntheticInput == true {
-                    statusPill("Synthetic Input", color: .orange)
-                }
-            }
+private struct JanusStatusPill: View {
+    let text: String
+    let color: Color
 
-            Text(target.bundleIdentifier)
-                .font(.caption.monospaced())
-                .foregroundStyle(.secondary)
-
-            Text("Ops: \(target.allowedOperations.joined(separator: ", "))")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-
-            if let roots = target.workspaceRoots, !roots.isEmpty {
-                Text("Roots: \(roots.joined(separator: ", "))")
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .padding(.vertical, JanusHostTokens.spacingXS)
-    }
-
-    private func permissionRow(
-        title: String,
-        subtitle: String,
-        badgeText: String,
-        badgeColor: Color,
-        anchor: String
-    ) -> some View {
-        HStack(alignment: .center, spacing: JanusHostTokens.spacingLG) {
-            VStack(alignment: .leading, spacing: JanusHostTokens.spacingXS) {
-                HStack(spacing: JanusHostTokens.spacingMD) {
-                    Text(title)
-                        .font(.body)
-                    statusPill(badgeText, color: badgeColor)
-                }
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer()
-
-            Button("Open System Settings…") {
-                uiModel.openSystemSettings(anchor: anchor)
-            }
-        }
-        .padding(.vertical, JanusHostTokens.spacingXS)
-    }
-
-    private func statusPill(_ text: String, color: Color) -> some View {
+    var body: some View {
         Text(text)
             .font(.caption.weight(.medium))
             .foregroundStyle(color)
@@ -406,11 +645,15 @@ struct SettingsView: View {
                 in: RoundedRectangle(cornerRadius: JanusHostTokens.badgeCornerRadius)
             )
     }
+}
 
-    private func feedbackBanner(_ feedback: HostUIModel.FeedbackMessage) -> some View {
+private struct JanusFeedbackBanner: View {
+    let feedback: HostUIModel.FeedbackMessage
+
+    var body: some View {
         let color: Color = feedback.isError ? .red : .green
         let icon = feedback.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"
-        return HStack(spacing: JanusHostTokens.spacingMD) {
+        HStack(spacing: JanusHostTokens.spacingMD) {
             Label(feedback.text, systemImage: icon)
                 .font(.caption)
                 .foregroundStyle(color)
@@ -422,8 +665,10 @@ struct SettingsView: View {
             in: RoundedRectangle(cornerRadius: JanusHostTokens.bannerCornerRadius)
         )
     }
+}
 
-    private func humanizeSessionState(_ raw: String) -> String {
+private enum JanusCopyHelpers {
+    static func humanizeSessionState(_ raw: String) -> String {
         switch raw {
         case "unlocked_aqua":
             return "Unlocked Aqua"
@@ -436,14 +681,14 @@ struct SettingsView: View {
         }
     }
 
-    private func humanizeCapabilityStatus(_ raw: String) -> String {
+    static func humanizeCapabilityStatus(_ raw: String) -> String {
         switch raw {
         case "ready":
             return "Ready"
         case "permission_required":
             return "Permission Required"
         case "per_target":
-            return "Per-target"
+            return "Per-Target"
         case "degraded":
             return "Degraded"
         case "unavailable":
@@ -455,7 +700,7 @@ struct SettingsView: View {
         }
     }
 
-    private func capabilityColor(_ raw: String) -> Color {
+    static func capabilityColor(_ raw: String) -> Color {
         switch raw {
         case "ready":
             return .green
@@ -465,6 +710,19 @@ struct SettingsView: View {
             return .secondary
         default:
             return .secondary
+        }
+    }
+
+    static func agentStatusColor(for status: String) -> Color {
+        switch status {
+        case "enabled":
+            return .green
+        case "requires_approval":
+            return .orange
+        case "not_registered", "not_found":
+            return .secondary
+        default:
+            return .red
         }
     }
 }

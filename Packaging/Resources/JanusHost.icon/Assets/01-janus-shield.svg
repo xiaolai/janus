@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="shieldLeftGrad" x1="369" y1="166" x2="369" y2="858" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#EDF2FA"/>
+    </linearGradient>
+    <linearGradient id="shieldRightGrad" x1="655" y1="166" x2="655" y2="858" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E4EBF7"/>
+      <stop offset="100%" stop-color="#C5D0E4"/>
+    </linearGradient>
+  </defs>
+  <!-- Right facet (drawn with 0.5px overlap under left spine to prevent subpixel seam) -->
+  <path
+    fill="url(#shieldRightGrad)"
+    d="M 511.5 166 C 618 166, 722 196, 798 242 C 798 468, 718 712, 511.5 858 L 511.5 654 Q 542 654, 572 646 L 560.166 482 A 68 68 0 0 0 511.5 366 L 511.5 166 Z"
+  />
+  <!-- Left facet -->
+  <path
+    fill="url(#shieldLeftGrad)"
+    d="M 512 166 C 406 166, 302 196, 226 242 C 226 468, 306 712, 512 858 L 512 654 Q 482 654, 452 646 L 463.834 482 A 68 68 0 0 1 512 366 L 512 166 Z"
+  />
+</svg>

@@ -17,6 +17,7 @@ fi
 echo "==> [1/6] Checking VERSION consistency and Info.plist lint"
 plutil -lint Packaging/Info.plist >/dev/null
 python3 - "${REPO_ROOT}" <<'PY'
+import json
 import pathlib
 import plistlib
 import re
@@ -40,6 +41,7 @@ with (root / "Packaging/Info.plist").open("rb") as fh:
 plist_ver = str(plist_data.get("CFBundleShortVersionString", ""))
 bundle_ver = str(plist_data.get("CFBundleVersion", ""))
 icon_file = str(plist_data.get("CFBundleIconFile", ""))
+icon_name = str(plist_data.get("CFBundleIconName", ""))
 
 if not (version_txt == swift_ver == plist_ver):
     print(
@@ -56,12 +58,26 @@ if not bundle_ver.isdigit() or int(bundle_ver) < 4:
     )
     sys.exit(1)
 
-if icon_file != "JanusHost" or not (root / "Packaging/Resources/JanusHost.icns").is_file():
+icon_bundle_json = root / "Packaging/Resources/JanusHost.icon/icon.json"
+if (
+    icon_file != "JanusHost"
+    or icon_name != "JanusHost"
+    or not (root / "Packaging/Resources/JanusHost.icns").is_file()
+    or not icon_bundle_json.is_file()
+):
     print(
         f"error: invalid icon config (CFBundleIconFile={icon_file!r}, "
-        f"icns_exists={(root / 'Packaging/Resources/JanusHost.icns').is_file()})",
+        f"CFBundleIconName={icon_name!r}, "
+        f"icns_exists={(root / 'Packaging/Resources/JanusHost.icns').is_file()}, "
+        f"icon_json_exists={icon_bundle_json.is_file()})",
         file=sys.stderr,
     )
+    sys.exit(1)
+
+try:
+    json.loads(icon_bundle_json.read_text(encoding="utf-8"))
+except Exception as exc:
+    print(f"error: invalid Packaging/Resources/JanusHost.icon/icon.json: {exc}", file=sys.stderr)
     sys.exit(1)
 
 feed_url = plist_data.get("SUFeedURL")
@@ -138,6 +154,7 @@ forbidden_literals = [
     ("legacy_window_capture", "CGWindowList" + "CreateImage"),
     ("legacy_display_capture", "CGDisplay" + "CreateImage"),
     ("dynamic_loader", "dl" + "open"),
+    ("external_audit_tool", "fab" + "er"),
 ]
 
 private_ip_re = re.compile(

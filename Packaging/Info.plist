@@ -10,6 +10,8 @@
 	<string>JanusHostApp</string>
 	<key>CFBundleIconFile</key>
 	<string>JanusHost</string>
+	<key>CFBundleIconName</key>
+	<string>JanusHost</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.lixiaolai.janus.host</string>
 	<key>CFBundleInfoDictionaryVersion</key>
