@@ -43,7 +43,7 @@ fi
 
 echo "Signing mode: ${SIGN_MODE}"
 
-PRODUCTS=(JanusHostApp janus janus-mcp janus-vm-guest JanusTestTargetApp)
+PRODUCTS=(JanusHostApp janus janus-mcp JanusTestTargetApp)
 for product in "${PRODUCTS[@]}"; do
   echo "Building release product: ${product}"
   swift build -c release --product "${product}"
@@ -92,12 +92,10 @@ with dst.open("wb") as fh:
 PY
 plutil -lint "${EMBEDDED_AGENT_PLIST}" >/dev/null
 
-# Copy thin CLI & MCP adapters and VM guest helper
-mkdir -p "${DIST_DIR}/bin"
+# Copy thin CLI & MCP adapters
 cp -f "${BIN_DIR}/janus" "${DIST_DIR}/janus"
 cp -f "${BIN_DIR}/janus-mcp" "${DIST_DIR}/janus-mcp"
-cp -f "${BIN_DIR}/janus-vm-guest" "${DIST_DIR}/bin/janus-vm-guest"
-chmod 755 "${DIST_DIR}/janus" "${DIST_DIR}/janus-mcp" "${DIST_DIR}/bin/janus-vm-guest"
+chmod 755 "${DIST_DIR}/janus" "${DIST_DIR}/janus-mcp"
 
 # Assemble JanusTestTargetApp.app
 TEST_APP="${DIST_DIR}/JanusTestTargetApp.app"
@@ -148,9 +146,6 @@ codesign "${COMMON_SIGN_ARGS[@]}" --identifier "com.lixiaolai.janus.cli" --sign 
 echo "Signing dist/janus-mcp"
 codesign "${COMMON_SIGN_ARGS[@]}" --identifier "com.lixiaolai.janus.mcp" --sign "${SIGN_IDENTITY}" "${DIST_DIR}/janus-mcp" >/dev/null
 
-echo "Signing dist/bin/janus-vm-guest"
-codesign "${COMMON_SIGN_ARGS[@]}" --identifier "com.lixiaolai.janus.vm-guest" --sign "${SIGN_IDENTITY}" "${DIST_DIR}/bin/janus-vm-guest" >/dev/null
-
 echo "Signing dist/JanusTestTargetApp.app"
 codesign "${COMMON_SIGN_ARGS[@]}" --sign "${SIGN_IDENTITY}" "${TEST_APP}" >/dev/null
 
@@ -158,7 +153,6 @@ echo "Verifying signatures"
 codesign --verify --deep --strict "${HOST_APP}"
 codesign --verify --strict "${DIST_DIR}/janus"
 codesign --verify --strict "${DIST_DIR}/janus-mcp"
-codesign --verify --strict "${DIST_DIR}/bin/janus-vm-guest"
 codesign --verify --deep --strict "${TEST_APP}"
 
 echo "Checking privilege-boundary linkages via otool -L"

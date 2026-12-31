@@ -184,13 +184,11 @@ copy_bin() {
 }
 copy_bin "janus"
 copy_bin "janus-mcp"
-copy_bin "janus-vm-guest"
 
 HOST_APP="${WORK_DIR}/JanusHost.app"
 HOST_BIN="${HOST_APP}/Contents/MacOS/JanusHostApp"
 CLI_BIN="${WORK_DIR}/bin/janus"
 MCP_BIN="${WORK_DIR}/bin/janus-mcp"
-GUEST_BIN="${WORK_DIR}/bin/janus-vm-guest"
 
 KEYCHAIN_STATE="unknown"
 if security show-keychain-info "${HOME}/Library/Keychains/login.keychain-db" >/dev/null 2>&1; then
@@ -220,36 +218,6 @@ OS_BUILD="$(sw_vers -buildVersion 2>/dev/null || echo unknown)"
 AQUA_OK=0
 if launchctl print "gui/${UID_VAL}" >/dev/null 2>&1; then
   AQUA_OK=1
-fi
-
-GUEST_SMOKE_OK=0
-GUEST_PROTO_VER=0
-if [[ -x "${GUEST_BIN}" ]]; then
-  SMOKE_OUT="$(python3 - "${GUEST_BIN}" <<'PY'
-import json, subprocess, sys
-p = subprocess.Popen([sys.argv[1], "--serve", "--stdio"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-for r in (
-    {"jsonrpc": "2.0", "id": 1, "method": "ping"},
-    {"jsonrpc": "2.0", "id": 2, "method": "health"},
-    {"jsonrpc": "2.0", "id": 3, "method": "shutdown"},
-):
-    p.stdin.write(json.dumps(r) + "\n")
-p.stdin.flush()
-p.stdin.close()
-lines = [json.loads(ln) for ln in p.stdout.read().splitlines() if ln.strip()]
-p.wait(timeout=5)
-ok = (
-    len(lines) == 3
-    and (lines[0].get("result") or {}).get("ok") is True
-    and (lines[1].get("result") or {}).get("protocolVersion") == 3
-    and (lines[2].get("result") or {}).get("shuttingDown") is True
-)
-ver = (lines[1].get("result") or {}).get("protocolVersion") if len(lines) >= 2 else 0
-print(f"{1 if ok else 0} {ver}")
-PY
-)"
-  GUEST_SMOKE_OK="${SMOKE_OUT%% *}"
-  GUEST_PROTO_VER="${SMOKE_OUT##* }"
 fi
 
 LAUNCHD_OK=0
@@ -469,8 +437,6 @@ python3 - \
   "${CODESIGN_OK}" \
   "${AGENT_STATUS_RAW}" \
   "${AQUA_OK}" \
-  "${GUEST_SMOKE_OK}" \
-  "${GUEST_PROTO_VER}" \
   "${LAUNCHD_OK}" \
   "${HEALTH_OK}" \
   "${UNGRANTED_OK}" \
@@ -483,9 +449,9 @@ python3 - \
   "${BTM_JSON}" <<'PY'
 import json, sys
 (
-    os_ver, os_build, kc, cs_ok, agent_raw, aqua_ok, g_ok, g_ver,
+    os_ver, os_build, kc, cs_ok, agent_raw, aqua_ok,
     lc_ok, h_ok, ug_ok, mcp_ok, peer_raw, rb_ok, prompts, tcc_rc, tcc_to, btm_raw
-) = sys.argv[1:19]
+) = sys.argv[1:17]
 try:
     agent_obj = json.loads(agent_raw)
 except Exception:
@@ -508,8 +474,6 @@ out = {
     "agent_status": agent_obj.get("status"),
     "agent_supported": agent_obj.get("supported"),
     "aqua_session_present": aqua_ok == "1",
-    "vm_guest_stdio_ok": g_ok == "1",
-    "vm_guest_protocol_version": int(g_ver),
     "gui_launchd_checks": "executed" if aqua_ok == "1" else "skipped_no_aqua_session",
     "launchd_running": lc_ok == "1",
     "health_ok": h_ok == "1",
@@ -576,11 +540,10 @@ if raw_guest:
 if ci_exit != 0 or not guest or not vm_deleted:
     result_code = "FAIL"
 elif not guest.get("aqua_session_present"):
-    result_code = "PARTIAL_NO_AQUA" if (guest.get("codesign_strict_ok") and guest.get("vm_guest_stdio_ok")) else "FAIL"
+    result_code = "PARTIAL_NO_AQUA" if guest.get("codesign_strict_ok") else "FAIL"
 else:
     all_ok = all([
         guest.get("codesign_strict_ok"),
-        guest.get("vm_guest_stdio_ok"),
         guest.get("launchd_running"),
         guest.get("health_ok"),
         guest.get("ungranted_permission_required_ok"),

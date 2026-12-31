@@ -67,9 +67,8 @@ SRC_HOST_APP="${DIST_DIR}/JanusHost.app"
 SRC_TEST_APP="${DIST_DIR}/JanusTestTargetApp.app"
 SRC_CLI="$(resolve_bin "${DIST_DIR}/janus" "${DIST_DIR}/bin/janus")"
 SRC_MCP="$(resolve_bin "${DIST_DIR}/janus-mcp" "${DIST_DIR}/bin/janus-mcp")"
-SRC_GUEST="$(resolve_bin "${DIST_DIR}/bin/janus-vm-guest" "${DIST_DIR}/janus-vm-guest")"
 
-for req in "${SRC_HOST_APP}/Contents/MacOS/JanusHostApp" "${SRC_TEST_APP}/Contents/MacOS/JanusTestTargetApp" "${SRC_CLI}" "${SRC_MCP}" "${SRC_GUEST}"; do
+for req in "${SRC_HOST_APP}/Contents/MacOS/JanusHostApp" "${SRC_TEST_APP}/Contents/MacOS/JanusTestTargetApp" "${SRC_CLI}" "${SRC_MCP}"; do
   if [[ ! -x "${req}" ]]; then
     echo "error: missing required executable: ${req}" >&2
     exit 1
@@ -130,14 +129,12 @@ cp -R "${SRC_HOST_APP}" "${TMP_ROOT}/JanusHost.app"
 cp -R "${SRC_TEST_APP}" "${TMP_ROOT}/JanusTestTargetApp.app"
 cp -f "${SRC_CLI}" "${STAGE_BIN}/janus"
 cp -f "${SRC_MCP}" "${STAGE_BIN}/janus-mcp"
-cp -f "${SRC_GUEST}" "${STAGE_BIN}/janus-vm-guest"
-chmod 755 "${STAGE_BIN}/janus" "${STAGE_BIN}/janus-mcp" "${STAGE_BIN}/janus-vm-guest"
+chmod 755 "${STAGE_BIN}/janus" "${STAGE_BIN}/janus-mcp"
 
 HOST_BIN="${TMP_ROOT}/JanusHost.app/Contents/MacOS/JanusHostApp"
 TEST_BIN="${TMP_ROOT}/JanusTestTargetApp.app/Contents/MacOS/JanusTestTargetApp"
 CLI_BIN="${STAGE_BIN}/janus"
 MCP_BIN="${STAGE_BIN}/janus-mcp"
-GUEST_BIN="${STAGE_BIN}/janus-vm-guest"
 
 SOCK_PATH="${TMP_ROOT}/j.sock"
 if [[ ${#SOCK_PATH} -ge 104 ]]; then
@@ -231,7 +228,6 @@ python3 - \
   "${HOST_BIN}" \
   "${CLI_BIN}" \
   "${MCP_BIN}" \
-  "${GUEST_BIN}" \
   "${SOCK_PATH}" \
   "${ALLOW_ADHOC_DEV}" \
   "${OUT_RECEIPT}" \
@@ -262,14 +258,13 @@ import time
     host_bin,
     cli_bin,
     mcp_bin,
-    guest_bin,
     sock_path,
     allow_adhoc_str,
     out_receipt,
     commit_sha,
     os_version,
     os_build,
-) = sys.argv[1:18]
+) = sys.argv[1:17]
 
 allow_adhoc = allow_adhoc_str == "1"
 checks = {}
@@ -605,55 +600,22 @@ checks["05_mcp_and_peer_reject"] = {"passed": ok_5, "mcp_ok": mcp_ok, "peer_ok":
 if not ok_5:
     failures.append(f"05_mcp_and_peer_reject failed: mcp={mcp_ok} peer={peer_ok}")
 
-# 6. janus-vm-guest --serve --stdio live smoke
-guest_ok = False
-guest_ver = None
-try:
-    gp = subprocess.Popen([guest_bin, "--serve", "--stdio"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    reqs = [
-        {"jsonrpc": "2.0", "id": 1, "method": "ping"},
-        {"jsonrpc": "2.0", "id": 2, "method": "health"},
-        {"jsonrpc": "2.0", "id": 3, "method": "shutdown"},
-    ]
-    for r in reqs:
-        gp.stdin.write(json.dumps(r) + "\n")
-    gp.stdin.flush()
-    gp.stdin.close()
-    lines = [json.loads(ln) for ln in gp.stdout.read().splitlines() if ln.strip()]
-    gp.wait(timeout=5)
-    if len(lines) == 3:
-        r1 = lines[0].get("result") or {}
-        r2 = lines[1].get("result") or {}
-        r3 = lines[2].get("result") or {}
-        guest_ver = r2.get("protocolVersion")
-        guest_ok = (
-            r1.get("ok") is True and r1.get("protocolVersion") == 3
-            and r2.get("ok") is True and r2.get("protocolVersion") == 3 and r2.get("agent") == "janus-vm-guest"
-            and r3.get("ok") is True and r3.get("shuttingDown") is True
-        )
-except Exception:
-    guest_ok = False
-
-checks["06_vm_guest_stdio_smoke"] = {"passed": guest_ok, "protocol_version": guest_ver}
-if not guest_ok:
-    failures.append("06_vm_guest_stdio_smoke failed")
-
-# 7. Clean rollback: bootout + confirm launchctl print gone + HOST_UNAVAILABLE (exit 12)
+# 6. Clean rollback: bootout + confirm launchctl print gone + HOST_UNAVAILABLE (exit 12)
 subprocess.run(["launchctl", "bootout", f"gui/{uid_val}/{host_label}"], capture_output=True, timeout=10.0)
 time.sleep(0.3)
 lc_after = subprocess.run(["launchctl", "print", f"gui/{uid_val}/{host_label}"], capture_output=True, text=True, timeout=5.0)
 gone_from_launchd = lc_after.returncode != 0
 rb_rc, rb_data, _ = run_cli(["health", "--socket", sock_path], timeout=5.0)
 rb_err = ((rb_data or {}).get("error") or {}).get("code") if isinstance(rb_data, dict) else None
-ok_7 = gone_from_launchd and rb_rc == 12 and rb_err == "HOST_UNAVAILABLE"
-checks["07_clean_rollback"] = {
-    "passed": ok_7,
+ok_6 = gone_from_launchd and rb_rc == 12 and rb_err == "HOST_UNAVAILABLE"
+checks["06_clean_rollback"] = {
+    "passed": ok_6,
     "gone_from_launchd": gone_from_launchd,
     "rc": rb_rc,
     "error_code": rb_err,
 }
-if not ok_7:
-    failures.append(f"07_clean_rollback failed: gone={gone_from_launchd} rc={rb_rc} err={rb_err}")
+if not ok_6:
+    failures.append(f"06_clean_rollback failed: gone={gone_from_launchd} rc={rb_rc} err={rb_err}")
 
 receipt = {
     "schema_version": 1,
@@ -666,7 +628,7 @@ receipt = {
     "bundle_id": "com.lixiaolai.janus.host",
     "session_state": session_state or "unknown",
     "result_code": "OK" if not failures else "FAIL",
-    "notes": "; ".join(failures) if failures else "all 7 gui launchd acceptance checks passed",
+    "notes": "; ".join(failures) if failures else "all 6 gui launchd acceptance checks passed",
     "checks": checks,
 }
 
