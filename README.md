@@ -1,15 +1,24 @@
-# Janus
+# Janus (`v0.1.0`)
 
-**Janus** is a Swift macOS multi-agent TCC permission broker (`Janus.app`) with thin CLI and MCP stdio adapters communicating over local XPC.
+**Janus** is a standalone, zero-external-dependency **Swift 6** macOS multi-agent TCC permission broker (`JanusHost.app`) with thin signed CLI (`janus`) and MCP stdio (`janus-mcp`) adapters communicating over `AF_UNIX` `SOCK_STREAM` with kernel-verified peer authentication.
 
-It gives multiple interchangeable AI agents a single stable, user-authorized macOS host identity, explicit policy enforcement, structured JSON error codes, and bounded timeouts so unattended queues fail fast instead of hanging on unanswered permission prompts.
+It gives interchangeable AI agents a single stable, user-authorized macOS host identity, explicit default-deny policy enforcement, structured JSON error codes, and bounded timeouts so unattended queues fail fast instead of hanging on unanswered permission prompts.
 
-## v1 Scope
+## Architecture (`v0.1.0`)
 
-- Operations: `capabilities.list` and `test_window.title` (fixed synthetic test window only; read-only).
-- Transport: local XPC with code-signing requirements between adapters and `Janus.app`.
-- Preflight: non-prompting permission checks; interactive grants occur only in `Janus.app` Settings.
-- Failure model: structured JSON errors, 5-second deadline, no silent direct-execution fallback when offline.
-- Logging: metadata-only audit trail (no window titles, screenshots, env vars, or raw arguments).
+- **Layer 1 — Pure Policy & Protocol:** `JanusProtocol`, `JanusPolicy` (zero GUI/TCC imports; Rattle T2 proved with 1,504/1,504 Swift differential replay).
+- **Layer 2 — Transport & Peer Auth:** `JanusTransport` (`AF_UNIX` `SOCK_STREAM`, `0700`/`0600` permissions, `SCM_RIGHTS`, `LOCAL_PEERTOKEN` → `audit_token_t` → Developer ID + Bundle ID allowlist).
+- **Layer 3 — Host Pipeline & Capabilities:** `JanusHostCore`, `JanusCapabilityIdentity`, `JanusCapabilityAX` (`test_window.title`, bounded `ax.tree`), `JanusCapabilityCapture` (warm `ScreenCaptureKit` / `SCScreenshotManager`).
+- **Layer 4 — Apps & Thin Adapters:**
+  - `JanusHost.app` (`JanusHostApp`) — pure SwiftUI `LSUIElement` host app with `SMAppService` CLI (`--agent-status`, `--register-agent`, `--unregister-agent`) and embedded `Contents/Library/LaunchAgents/com.lixiaolai.janus.host.plist`.
+  - `janus` (`JanusCLI`) — stdout JSON-only (`health`, `capabilities`, `call`, `doctor`, `version`), fail-closed (`HOST_UNAVAILABLE`, exit `12`), links zero `AppKit`/`ApplicationServices`/`ScreenCaptureKit`.
+  - `janus-mcp` (`JanusMCP`) — strict JSON-RPC 2.0 MCP stdio adapter (`ListTools`, `CallTool`), links zero privileged frameworks.
+  - `JanusTestTargetApp` — controllable native window fixture for headless/remote acceptance harnesses.
 
-Architecture decision docs live in the sibling [`../dev-docs/`](../dev-docs/) repository (start with [`../dev-docs/JANUS_ARCHITECTURE_DECISION_2026-12-31.md`](../dev-docs/JANUS_ARCHITECTURE_DECISION_2026-12-31.md)).
+## Verification & Packaging
+
+- **Verify gate:** `./scripts/verify.sh` (`swift test` 29/29, `scripts/mutant_check.py` 14/14 killed, release build, `otool -L` privilege-boundary check, static hygiene scan).
+- **Release build:** `JANUS_SIGN_IDENTITY="Developer ID Application: <NAME>" ./Packaging/scripts/build-app.sh`
+- **Acceptance & CI:** `Packaging/scripts/acceptance-mini.sh`, `Packaging/scripts/acceptance-gui-launchd.sh`, `Packaging/scripts/tart-ci.sh`, `Packaging/scripts/check-mdm-sck.sh`, `Packaging/scripts/rollback.sh`.
+
+Architecture decision docs, formal proof receipts, live test receipts, and the 40-item feature ledger live in the sibling [`../dev-docs/`](../dev-docs/) repository (start with [`../dev-docs/JANUS_FEATURE_LEDGER.md`](../dev-docs/JANUS_FEATURE_LEDGER.md)).
