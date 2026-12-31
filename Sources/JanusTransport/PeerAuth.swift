@@ -73,15 +73,20 @@ public enum SelfTeamRequirementBuilder {
         return teamID
     }
 
-    public static func buildRequirement(teamID: String, bundleIDs: Set<String>?) throws -> SecRequirement {
+    public static func buildRequirementString(teamID: String, bundleIDs: Set<String>?) throws -> String {
         guard isValidTeamID(teamID) else {
             throw JanusError(code: .peerRejected, detailCode: "invalid_team_id")
         }
         var clauses = [
             "anchor apple generic",
+            "certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */",
+            "certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */",
             "certificate leaf[subject.OU] = \"\(teamID)\"",
         ]
-        if let bundleIDs, !bundleIDs.isEmpty {
+        if let bundleIDs {
+            guard !bundleIDs.isEmpty else {
+                throw JanusError(code: .peerRejected, detailCode: "empty_bundle_allowlist")
+            }
             let sorted = bundleIDs.sorted()
             for bid in sorted {
                 guard isValidBundleID(bid) else {
@@ -91,7 +96,11 @@ public enum SelfTeamRequirementBuilder {
             let idExpr = sorted.map { "identifier \"\($0)\"" }.joined(separator: " or ")
             clauses.append("(\(idExpr))")
         }
-        let requirementString = clauses.joined(separator: " and ")
+        return clauses.joined(separator: " and ")
+    }
+
+    public static func buildRequirement(teamID: String, bundleIDs: Set<String>?) throws -> SecRequirement {
+        let requirementString = try buildRequirementString(teamID: teamID, bundleIDs: bundleIDs)
         return try compileRequirement(requirementString)
     }
 

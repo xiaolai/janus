@@ -57,6 +57,11 @@ public final class PerPIDWorkerPool: @unchecked Sendable {
     private var slots: [String: TargetSlot] = [:]
     private var lateDiscards: Int = 0
     private let timerQueue = DispatchQueue(label: "com.lixiaolai.janus.worker.timers", qos: .userInteractive)
+    private let replyQueue = DispatchQueue(
+        label: "com.lixiaolai.janus.worker.replies",
+        qos: .userInteractive,
+        attributes: .concurrent
+    )
     private let onLateDiscard: (@Sendable (String) -> Void)?
 
     public init(onLateDiscard: (@Sendable (String) -> Void)? = nil) {
@@ -116,9 +121,11 @@ public final class PerPIDWorkerPool: @unchecked Sendable {
         let token = DispatchToken()
         let timer = DispatchSource.makeTimerSource(queue: timerQueue)
         timer.schedule(deadline: deadline, leeway: .milliseconds(1))
-        timer.setEventHandler {
+        timer.setEventHandler { [replyQueue] in
             if token.claim() {
-                completion(.deadlineExceeded)
+                replyQueue.async {
+                    completion(.deadlineExceeded)
+                }
             }
         }
         token.attachTimer(timer)

@@ -55,6 +55,12 @@ public final class UnixSocketServer: @unchecked Sendable {
         qos: .userInitiated,
         attributes: .concurrent
     )
+    private let rejectQueue = DispatchQueue(
+        label: "com.lixiaolai.janus.transport.reject",
+        qos: .utility,
+        attributes: .concurrent
+    )
+    private let rejectSemaphore = DispatchSemaphore(value: 8)
     private let connectionSemaphore: DispatchSemaphore
     private let acceptGroup = DispatchGroup()
 
@@ -235,13 +241,23 @@ public final class UnixSocketServer: @unchecked Sendable {
             applySocketTimeout(fd: clientFD, seconds: 2)
 
             guard connectionSemaphore.wait(timeout: .now()) == .success else {
-                let busy = JanusResponse.failure(
-                    requestId: "unknown",
-                    operation: "unknown",
-                    error: JanusError(code: .targetBusy, detailCode: "server_connection_limit")
-                )
-                try? writeFrame(fd: clientFD, response: busy)
-                close(clientFD)
+                if rejectSemaphore.wait(timeout: .now()) == .success {
+                    let busy = JanusResponse.failure(
+                        requestId: "unknown",
+                        operation: "unknown",
+                        error: JanusError(code: .targetBusy, detailCode: "server_connection_limit")
+                    )
+                    applySocketTimeout(fd: clientFD, seconds: 1)
+                    rejectQueue.async { [rejectSemaphore] in
+                        defer {
+                            close(clientFD)
+                            rejectSemaphore.signal()
+                        }
+                        try? writeFrame(fd: clientFD, response: busy)
+                    }
+                } else {
+                    close(clientFD)
+                }
                 continue
             }
 

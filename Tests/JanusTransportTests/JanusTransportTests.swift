@@ -224,6 +224,38 @@ final class JanusTransportTests: XCTestCase {
         }
     }
 
+    func testDeveloperIDRequirementPinsOIDsTeamAndAllowedBundles() throws {
+        let bundles: Set<String> = [
+            "com.lixiaolai.janus.cli",
+            "com.lixiaolai.janus.mcp",
+        ]
+        let reqString = try SelfTeamRequirementBuilder.buildRequirementString(
+            teamID: "TESTTEAM01",
+            bundleIDs: bundles
+        )
+        XCTAssertTrue(reqString.contains("anchor apple generic"))
+        XCTAssertTrue(reqString.contains("certificate 1[field.1.2.840.113635.100.6.2.6]"))
+        XCTAssertTrue(reqString.contains("certificate leaf[field.1.2.840.113635.100.6.1.13]"))
+        XCTAssertTrue(reqString.contains("certificate leaf[subject.OU] = \"TESTTEAM01\""))
+        XCTAssertTrue(reqString.contains("identifier \"com.lixiaolai.janus.cli\""))
+        XCTAssertTrue(reqString.contains("identifier \"com.lixiaolai.janus.mcp\""))
+
+        // Verify the generated string compiles cleanly with Security.framework.
+        XCTAssertNoThrow(try SelfTeamRequirementBuilder.buildRequirement(
+            teamID: "TESTTEAM01",
+            bundleIDs: bundles
+        ))
+
+        // Non-nil empty allowlist must fail closed.
+        XCTAssertThrowsError(try SelfTeamRequirementBuilder.buildRequirementString(
+            teamID: "TESTTEAM01",
+            bundleIDs: []
+        )) { err in
+            XCTAssertEqual((err as? JanusError)?.code, .peerRejected)
+            XCTAssertEqual((err as? JanusError)?.detailCode, "empty_bundle_allowlist")
+        }
+    }
+
     private func makeShortSocketDir(permissions: mode_t) throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("jt-\(UUID().uuidString.prefix(6))")

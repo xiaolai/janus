@@ -58,14 +58,41 @@ for req in "${HOST_BIN}" "${CLI_BIN}" "${MCP_BIN}"; do
 done
 
 ACC_BASE="${HOME}/Library/Application Support/Janus"
+CREATED_ACC_BASE=0
+if [[ ! -d "${ACC_BASE}" ]]; then
+  CREATED_ACC_BASE=1
+fi
 mkdir -p "${ACC_BASE}"
 chmod 700 "${ACC_BASE}"
+TMP_ROOT=""
+HOST_PID=""
+cleanup() {
+  if [[ -n "${HOST_PID}" ]] && kill -0 "${HOST_PID}" >/dev/null 2>&1; then
+    kill -TERM "${HOST_PID}" >/dev/null 2>&1 || true
+    for _ in $(seq 1 30); do
+      if ! kill -0 "${HOST_PID}" >/dev/null 2>&1; then
+        break
+      fi
+      sleep 0.1
+    done
+    if kill -0 "${HOST_PID}" >/dev/null 2>&1; then
+      kill -KILL "${HOST_PID}" >/dev/null 2>&1 || true
+    fi
+  fi
+  if [[ -n "${TMP_ROOT}" ]]; then
+    rm -rf "${TMP_ROOT}"
+  fi
+  if [[ "${CREATED_ACC_BASE}" -eq 1 ]]; then
+    rmdir "${ACC_BASE}" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+
 TMP_ROOT="$(mktemp -d "${ACC_BASE}/acc.XXXXXX")"
 chmod 700 "${TMP_ROOT}"
 SOCK_PATH="${TMP_ROOT}/janus.sock"
 if [[ ${#SOCK_PATH} -ge 104 ]]; then
   echo "error: socket path exceeds 103 bytes: ${#SOCK_PATH}" >&2
-  rm -rf "${TMP_ROOT}"
   exit 1
 fi
 
@@ -89,24 +116,6 @@ JSON
 chmod 600 "${ALLOWLIST_PATH}"
 : > "${AUDIT_LOG}"
 chmod 600 "${AUDIT_LOG}"
-
-HOST_PID=""
-cleanup() {
-  if [[ -n "${HOST_PID}" ]] && kill -0 "${HOST_PID}" >/dev/null 2>&1; then
-    kill -TERM "${HOST_PID}" >/dev/null 2>&1 || true
-    for _ in $(seq 1 30); do
-      if ! kill -0 "${HOST_PID}" >/dev/null 2>&1; then
-        break
-      fi
-      sleep 0.1
-    done
-    if kill -0 "${HOST_PID}" >/dev/null 2>&1; then
-      kill -KILL "${HOST_PID}" >/dev/null 2>&1 || true
-    fi
-  fi
-  rm -rf "${TMP_ROOT}"
-}
-trap cleanup EXIT
 
 HOST_ARGS=(
   --daemon-only
@@ -208,10 +217,55 @@ def run_cli(args, extra_env=None, timeout=10.0):
     return proc.returncode, out, proc.stderr.strip(), parsed, elapsed_ms
 
 
+def measure_process_counts(pid):
+    fds = None
+    threads = None
+    try:
+        p = subprocess.run(
+            ["lsof", "-nP", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        if p.returncode == 0 and p.stdout.strip():
+            fds = max(0, len(p.stdout.splitlines()) - 1)
+    except Exception:
+        fds = None
+    try:
+        p = subprocess.run(
+            ["ps", "-M", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        if p.returncode == 0 and p.stdout.strip():
+            threads = max(0, len(p.stdout.splitlines()) - 1)
+    except Exception:
+        threads = None
+    return fds, threads
+
+
+fds_before, threads_before = measure_process_counts(host_pid)
+
 # 1. janus health --socket ...
 rc, out, err, data, ms = run_cli(["health", "--socket", sock_path])
+health_payload = ((data or {}).get("payload") or {}).get("value") if isinstance(data, dict) else None
+readiness = health_payload.get("readiness") if isinstance(health_payload, dict) else None
+reported_session_state = readiness.get("sessionState") if isinstance(readiness, dict) else None
+reported_permissions = (
+    readiness.get("permissions")
+    if isinstance(readiness, dict) and isinstance(readiness.get("permissions"), dict)
+    else {}
+)
+ax_permission_state = reported_permissions.get("Accessibility")
 ok_1 = rc == 0 and isinstance(data, dict) and data.get("ok") is True
-checks["01_health"] = {"passed": ok_1, "rc": rc, "latency_ms": ms}
+checks["01_health"] = {
+    "passed": ok_1,
+    "rc": rc,
+    "latency_ms": ms,
+    "session_state": reported_session_state,
+    "accessibility_state": ax_permission_state,
+}
 if not ok_1:
     failures.append(f"01_health failed: rc={rc} out={out} err={err}")
 
@@ -369,19 +423,52 @@ else:
     if not peer_ok:
         failures.append(f"04_peer_reject failed: {peer_note}")
 
-# 5. Ungranted test_window.title returns <5s with structured error
+# 5. test_window.title fast error matches reported session/Accessibility state (never conflate 11 vs 13)
 rc, out, err, data, ms = run_cli(["call", "test_window.title", "--target", "test_window", "--socket", sock_path], timeout=6.0)
-allowed_codes = {"PERMISSION_REQUIRED", "SESSION_LOCKED", "GUI_ABSENT", "TARGET_UNAVAILABLE"}
 err_code = ((data or {}).get("error") or {}).get("code") if isinstance(data, dict) else None
-ok_5 = ms < 5000 and isinstance(data, dict) and data.get("ok") is False and err_code in allowed_codes
+expected_code = None
+expected_rc = None
+ax_grant_present = False
+if reported_session_state == "locked_aqua":
+    expected_code = "SESSION_LOCKED"
+    expected_rc = 12
+elif reported_session_state == "gui_absent":
+    expected_code = "GUI_ABSENT"
+    expected_rc = 12
+elif ax_permission_state == "required":
+    expected_code = "PERMISSION_REQUIRED"
+    expected_rc = 11
+elif ax_permission_state == "unknown":
+    expected_code = "PERMISSION_UNKNOWN"
+    expected_rc = 11
+elif ax_permission_state == "granted":
+    expected_code = "TARGET_UNAVAILABLE"
+    expected_rc = 13
+    ax_grant_present = True
+
+ok_5 = (
+    expected_code is not None
+    and ms < 5000
+    and isinstance(data, dict)
+    and data.get("ok") is False
+    and err_code == expected_code
+    and rc == expected_rc
+)
 checks["05_ungranted_fast_error"] = {
     "passed": ok_5,
     "rc": rc,
+    "expected_rc": expected_rc,
     "error_code": err_code,
+    "expected_error_code": expected_code,
+    "accessibility_state": ax_permission_state,
+    "ax_grant_inherited_or_present": ax_grant_present,
     "latency_ms": ms,
 }
 if not ok_5:
-    failures.append(f"05_ungranted_fast_error failed: ms={ms} rc={rc} err_code={err_code}")
+    failures.append(
+        f"05_ungranted_fast_error failed: ms={ms} rc={rc} expected_rc={expected_rc} "
+        f"err_code={err_code} expected_code={expected_code} ax={ax_permission_state} session={reported_session_state}"
+    )
 
 # 6. Audit canary redaction check
 canary = "JANUS_CANARY_" + secrets.token_hex(12)
@@ -399,6 +486,10 @@ ok_6 = canary_hits == 0
 checks["06_audit_canary_redaction"] = {"passed": ok_6, "canary_hits": canary_hits}
 if not ok_6:
     failures.append(f"06_audit_canary_redaction failed: hits={canary_hits}")
+
+fds_after, threads_after = measure_process_counts(host_pid)
+fds_delta = (fds_after - fds_before) if (fds_before is not None and fds_after is not None) else None
+threads_delta = (threads_after - threads_before) if (threads_before is not None and threads_after is not None) else None
 
 # 7. Stop host cleanly -> verify janus health fails closed with HOST_UNAVAILABLE (exit 12)
 os.kill(host_pid, signal.SIGTERM)
@@ -425,11 +516,8 @@ p50 = sorted_lat[int(0.50 * (len(sorted_lat) - 1))]
 p95 = sorted_lat[min(len(sorted_lat) - 1, int(math.ceil(0.95 * len(sorted_lat))) - 1)]
 max_lat = max(sorted_lat)
 
-session_state = "unlocked_aqua"
-if err_code == "SESSION_LOCKED":
-    session_state = "locked_aqua"
-elif err_code == "GUI_ABSENT":
-    session_state = "gui_absent"
+session_state = reported_session_state if isinstance(reported_session_state, str) and reported_session_state else "unknown"
+prompt_observed = "not_monitored_over_ssh" if os.environ.get("SSH_CONNECTION") else "unknown"
 
 receipt = {
     "schema_version": 1,
@@ -443,13 +531,14 @@ receipt = {
     "team_id": "<redacted>",
     "caller_origin": "ssh_user_domain" if os.environ.get("SSH_CONNECTION") else "aqua_gui",
     "session_state": session_state,
+    "ax_grant_inherited_or_present": ax_grant_present,
     "scenario": "tier3_mini_acceptance",
     "expected_nonce_matched": False,
-    "prompt_observed": False,
+    "prompt_observed": prompt_observed,
     "result_code": "OK" if not failures else "FAIL",
     "latency_ms": {"p50": p50, "p95": p95, "max": max_lat},
-    "threads_delta": 0,
-    "fds_delta": 0,
+    "threads_delta": threads_delta,
+    "fds_delta": fds_delta,
     "attribution_subject_verified": not allow_adhoc and bool(checks.get("04_peer_reject", {}).get("passed")),
     "notes": "; ".join(failures) if failures else "all 7 acceptance checks passed",
     "checks": checks,

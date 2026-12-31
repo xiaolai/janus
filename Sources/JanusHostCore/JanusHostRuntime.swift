@@ -433,8 +433,22 @@ public final class JanusHostRuntime: @unchecked Sendable {
             resultCode: response.ok ? "OK" : (response.error?.code.rawValue ?? JanusErrorCode.internalError.rawValue),
             policyVersion: allowlist.policyVersion
         )
-        try? auditLog.append(record)
-        reply(ServerReply(response: response, attachFD: attachFD))
+        do {
+            try auditLog.append(record)
+            reply(ServerReply(response: response, attachFD: attachFD))
+        } catch {
+            if let attachFD, attachFD >= 0 {
+                close(attachFD)
+            }
+            let failResponse = JanusResponse.failure(
+                requestId: request.requestId,
+                operation: request.operation,
+                policyVersion: allowlist.policyVersion,
+                durationMs: elapsedMs(since: startNs),
+                error: JanusError(code: .internalError, detailCode: "audit_write_failed")
+            )
+            reply(ServerReply(response: failResponse, attachFD: nil))
+        }
     }
 }
 

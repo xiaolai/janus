@@ -270,6 +270,62 @@ final class JanusHostCoreTests: XCTestCase {
         XCTAssertEqual(workerPool.activeInFlightCount(), 0)
     }
 
+    func testAuditWriteFailureFailsClosed() throws {
+        let dir = try makeShortTempDir()
+        let auditDir = try makeShortTempDir()
+        defer {
+            chmod(auditDir.path, 0o700)
+            try? FileManager.default.removeItem(at: auditDir)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let socketPath = dir.appendingPathComponent("a.sock").path
+        let auditPath = auditDir.appendingPathComponent("audit.log").path
+        let provider = StubTitleProvider()
+        provider.attachFDOnReturn = true
+        let allowlist = AllowlistConfig(
+            policyVersion: "v1-audit-fail",
+            targets: [AllowlistTarget(
+                id: "fixture-app",
+                bundleIdentifier: "com.example.JanusTestTarget",
+                allowedOperations: [JanusOperation.testWindowTitle]
+            )]
+        )
+        let runtime = JanusHostRuntime(
+            socketPath: socketPath,
+            allowlist: allowlist,
+            auditLog: try AuditLog(path: auditPath),
+            authenticator: AllowPeerAuth(),
+            registry: CapabilityRegistry(providers: [provider]),
+            sessionProvider: StaticSessionStateProvider(.unlockedAqua)
+        )
+        try runtime.start()
+        defer { runtime.stop() }
+
+        // Trigger AuditLogError.directoryInsecure deterministically (even under elevated UIDs).
+        XCTAssertEqual(chmod(auditDir.path, 0o755), 0)
+
+        let healthResp = try UnixSocketClient.send(
+            request: JanusRequest(requestId: "audit-fail-health", operation: JanusOperation.health),
+            socketPath: socketPath
+        )
+        XCTAssertFalse(healthResp.response.ok)
+        XCTAssertEqual(healthResp.response.error?.code, .internalError)
+        XCTAssertEqual(healthResp.response.error?.detailCode, "audit_write_failed")
+
+        let workerResp = try UnixSocketClient.send(
+            request: JanusRequest(
+                requestId: "audit-fail-worker",
+                operation: JanusOperation.testWindowTitle,
+                params: ["target": "fixture-app"]
+            ),
+            socketPath: socketPath
+        )
+        XCTAssertFalse(workerResp.response.ok)
+        XCTAssertEqual(workerResp.response.error?.code, .internalError)
+        XCTAssertEqual(workerResp.response.error?.detailCode, "audit_write_failed")
+    }
+
     private func makeShortTempDir() throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("jh-\(UUID().uuidString.prefix(6))")

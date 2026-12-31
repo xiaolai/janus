@@ -1,3 +1,4 @@
+import CoreFoundation
 import Darwin
 import Foundation
 import JanusProtocol
@@ -9,17 +10,25 @@ private enum JanusMCPServer {
     static let protocolVersion = "2025-11-25"
     static let serverName = "janus-mcp"
     static let serverVersion = "0.1.0"
+    static let maxLineBytes = JanusProtocolConstants.maxFrameBytes // 1 MiB
+
+    enum CLIAction {
+        case help
+        case run(Config)
+    }
 
     struct Config {
         let socketPath: String
         let timeoutMs: Int
 
-        static func parse(arguments: [String]) -> Config {
+        static func parse(arguments: [String]) -> CLIAction {
             var socketPath = JanusSocketPath.defaultPath
             var timeoutMs = JanusProtocolConstants.defaultDeadlineMs
             var i = 1
             while i < arguments.count {
                 switch arguments[i] {
+                case "-h", "--help":
+                    return .help
                 case "--socket":
                     if i + 1 < arguments.count {
                         socketPath = arguments[i + 1]
@@ -35,35 +44,149 @@ private enum JanusMCPServer {
                 }
                 i += 1
             }
-            return Config(socketPath: socketPath, timeoutMs: timeoutMs)
+            return .run(Config(socketPath: socketPath, timeoutMs: timeoutMs))
+        }
+    }
+
+    private enum LineReadResult {
+        case line(Data)
+        case lineTooLong
+        case eof
+    }
+
+    private final class BoundedStdinReader {
+        private let maxBytes: Int
+        private var buffer = Data()
+        private var reachedEOF = false
+
+        init(maxBytes: Int) {
+            self.maxBytes = maxBytes
+        }
+
+        func nextLine() -> LineReadResult {
+            var lineData = Data()
+            var oversized = false
+            var chunk = [UInt8](repeating: 0, count: 4096)
+
+            while true {
+                if let nlIndex = buffer.firstIndex(of: 0x0A) {
+                    let segment = buffer[buffer.startIndex..<nlIndex]
+                    buffer.removeSubrange(buffer.startIndex...nlIndex)
+                    if oversized || lineData.count + segment.count > maxBytes {
+                        return .lineTooLong
+                    }
+                    lineData.append(segment)
+                    if lineData.last == 0x0D {
+                        lineData.removeLast()
+                    }
+                    return .line(lineData)
+                }
+
+                if !buffer.isEmpty {
+                    if oversized || lineData.count + buffer.count > maxBytes {
+                        oversized = true
+                        lineData.removeAll(keepingCapacity: false)
+                    } else {
+                        lineData.append(buffer)
+                    }
+                    buffer.removeAll(keepingCapacity: true)
+                }
+
+                if reachedEOF {
+                    if oversized {
+                        return .lineTooLong
+                    }
+                    if lineData.isEmpty {
+                        return .eof
+                    }
+                    if lineData.last == 0x0D {
+                        lineData.removeLast()
+                    }
+                    return .line(lineData)
+                }
+
+                let n = read(STDIN_FILENO, &chunk, chunk.count)
+                if n > 0 {
+                    buffer.append(contentsOf: chunk[0..<n])
+                } else if n == 0 {
+                    reachedEOF = true
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    reachedEOF = true
+                }
+            }
         }
     }
 
     static func main() {
-        let config = Config.parse(arguments: CommandLine.arguments)
-        while let line = readLine(strippingNewline: true) {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty { continue }
-            guard let data = trimmed.data(using: .utf8),
-                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+        let config: Config
+        switch Config.parse(arguments: CommandLine.arguments) {
+        case .help:
+            print("Usage: janus-mcp [--socket <path>] [--timeout-ms <ms>]")
+            fflush(stdout)
+            return
+        case .run(let parsed):
+            config = parsed
+        }
+
+        let reader = BoundedStdinReader(maxBytes: maxLineBytes)
+        while true {
+            let readResult = reader.nextLine()
+            let data: Data
+            switch readResult {
+            case .eof:
+                return
+            case .lineTooLong:
+                writeRPCError(id: NSNull(), code: -32600, message: "Invalid Request: line exceeds 1 MiB")
+                continue
+            case .line(let rawLine):
+                guard let line = String(data: rawLine, encoding: .utf8) else {
+                    writeRPCError(id: NSNull(), code: -32700, message: "Parse error")
+                    continue
+                }
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty { continue }
+                data = Data(trimmed.utf8)
+            }
+
+            guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
                 writeRPCError(id: NSNull(), code: -32700, message: "Parse error")
                 continue
             }
 
-            let id = obj["id"]
-            guard let method = obj["method"] as? String else {
-                if let id {
-                    writeRPCError(id: id, code: -32600, message: "Invalid Request")
-                }
+            let idInfo = validateRequestID(in: obj)
+            guard let jsonrpc = obj["jsonrpc"] as? String, jsonrpc == "2.0" else {
+                let errID = (idInfo.isPresent && idInfo.isValid) ? idInfo.value : NSNull()
+                writeRPCError(id: errID, code: -32600, message: "Invalid Request")
                 continue
             }
-            let params = (obj["params"] as? [String: Any]) ?? [:]
+            if idInfo.isPresent && !idInfo.isValid {
+                writeRPCError(id: NSNull(), code: -32600, message: "Invalid Request")
+                continue
+            }
+            guard let method = obj["method"] as? String, !method.isEmpty else {
+                let errID = idInfo.isPresent ? idInfo.value : NSNull()
+                writeRPCError(id: errID, code: -32600, message: "Invalid Request")
+                continue
+            }
 
             // Notifications (no `id`) receive no response.
-            if id == nil {
+            if !idInfo.isPresent {
                 continue
             }
-            let requestID = id!
+            let requestID = idInfo.value
+
+            let params: [String: Any]
+            if let rawParams = obj["params"] {
+                guard let dict = rawParams as? [String: Any] else {
+                    writeRPCError(id: requestID, code: -32602, message: "Invalid params")
+                    continue
+                }
+                params = dict
+            } else {
+                params = [:]
+            }
 
             switch method {
             case "initialize":
@@ -90,6 +213,46 @@ private enum JanusMCPServer {
             default:
                 writeRPCError(id: requestID, code: -32601, message: "Method not found: \(method)")
             }
+        }
+    }
+
+    private static func isBoolean(_ value: Any) -> Bool {
+        CFGetTypeID(value as CFTypeRef) == CFBooleanGetTypeID()
+    }
+
+    private static func validateRequestID(in obj: [String: Any]) -> (isPresent: Bool, isValid: Bool, value: Any) {
+        guard let rawID = obj["id"] else {
+            return (false, true, NSNull())
+        }
+        if rawID is String {
+            return (true, true, rawID)
+        }
+        if let num = rawID as? NSNumber, !isBoolean(num) {
+            return (true, true, num)
+        }
+        return (true, false, NSNull())
+    }
+
+    private static func parseStrictInt(_ value: Any) -> Int? {
+        guard let num = value as? NSNumber, !isBoolean(num) else {
+            return nil
+        }
+        if CFNumberIsFloatType(num as CFNumber) {
+            return nil
+        }
+        return Int(exactly: num.int64Value)
+    }
+
+    private static func allowedArgumentKeys(for toolName: String) -> Set<String> {
+        switch toolName {
+        case JanusOperation.health, JanusOperation.capabilitiesList:
+            return []
+        case JanusOperation.testWindowTitle, JanusOperation.capture:
+            return ["target", "timeoutMs", "expectedGeneration"]
+        case JanusOperation.axTree:
+            return ["target", "timeoutMs", "expectedGeneration", "maxDepth", "maxNodes"]
+        default:
+            return []
         }
     }
 
@@ -169,27 +332,64 @@ private enum JanusMCPServer {
             writeRPCError(id: id, code: -32602, message: "Missing tool name")
             return
         }
-        let args = (params["arguments"] as? [String: Any]) ?? [:]
+        guard JanusOperation.allKnown.contains(toolName) else {
+            writeRPCError(id: id, code: -32602, message: "Unknown tool")
+            return
+        }
+
+        let args: [String: Any]
+        if let rawArgs = params["arguments"] {
+            guard let dict = rawArgs as? [String: Any] else {
+                writeRPCError(id: id, code: -32602, message: "Invalid arguments")
+                return
+            }
+            args = dict
+        } else {
+            args = [:]
+        }
+
+        let allowedKeys = allowedArgumentKeys(for: toolName)
+        for key in args.keys where !allowedKeys.contains(key) {
+            writeRPCError(id: id, code: -32602, message: "Unknown argument: \(key)")
+            return
+        }
+
         var reqParams: [String: String] = [:]
-        if let target = args["target"] as? String {
+        if let rawTarget = args["target"] {
+            guard !isBoolean(rawTarget), let target = rawTarget as? String else {
+                writeRPCError(id: id, code: -32602, message: "Invalid argument: target")
+                return
+            }
             reqParams["target"] = target
         }
-        if let maxDepth = args["maxDepth"] as? Int {
+        if let rawMaxDepth = args["maxDepth"] {
+            guard let maxDepth = parseStrictInt(rawMaxDepth) else {
+                writeRPCError(id: id, code: -32602, message: "Invalid argument: maxDepth")
+                return
+            }
             reqParams["maxDepth"] = String(maxDepth)
-        } else if let maxDepthNum = args["maxDepth"] as? NSNumber {
-            reqParams["maxDepth"] = maxDepthNum.stringValue
         }
-        if let maxNodes = args["maxNodes"] as? Int {
+        if let rawMaxNodes = args["maxNodes"] {
+            guard let maxNodes = parseStrictInt(rawMaxNodes) else {
+                writeRPCError(id: id, code: -32602, message: "Invalid argument: maxNodes")
+                return
+            }
             reqParams["maxNodes"] = String(maxNodes)
-        } else if let maxNodesNum = args["maxNodes"] as? NSNumber {
-            reqParams["maxNodes"] = maxNodesNum.stringValue
         }
-        if let gen = args["expectedGeneration"] as? String {
+        if let rawGen = args["expectedGeneration"] {
+            guard !isBoolean(rawGen), let gen = rawGen as? String else {
+                writeRPCError(id: id, code: -32602, message: "Invalid argument: expectedGeneration")
+                return
+            }
             reqParams["expectedGeneration"] = gen
         }
 
         let requestedTimeout: Int
-        if let t = args["timeoutMs"] as? Int {
+        if let rawTimeout = args["timeoutMs"] {
+            guard let t = parseStrictInt(rawTimeout) else {
+                writeRPCError(id: id, code: -32602, message: "Invalid argument: timeoutMs")
+                return
+            }
             requestedTimeout = max(1, min(t, JanusProtocolConstants.maxDeadlineMs))
         } else {
             requestedTimeout = config.timeoutMs

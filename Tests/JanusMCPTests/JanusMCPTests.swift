@@ -153,6 +153,102 @@ final class JanusMCPTests: XCTestCase {
         XCTAssertEqual(err?["code"] as? String, "HOST_UNAVAILABLE")
     }
 
+    func testMCPValidationRejectsMalformedRequestsAndHelpExits() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jm-\(UUID().uuidString.prefix(6))")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let mcpBinary = try locateMCPBinary()
+        let missingSocket = dir.appendingPathComponent("missing.sock").path
+
+        // --help must exit 0 without blocking on stdin.
+        let helpProc = Process()
+        helpProc.executableURL = mcpBinary
+        helpProc.arguments = ["--help"]
+        let helpOut = Pipe()
+        helpProc.standardInput = Pipe() // Intentionally left open to prove non-blocking exit.
+        helpProc.standardOutput = helpOut
+        try helpProc.run()
+        let helpDeadline = Date().addingTimeInterval(2.0)
+        while helpProc.isRunning && Date() < helpDeadline {
+            usleep(10_000)
+        }
+        XCTAssertFalse(helpProc.isRunning, "janus-mcp --help blocked on stdin")
+        XCTAssertEqual(helpProc.terminationStatus, 0)
+        let helpText = String(decoding: helpOut.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        XCTAssertTrue(helpText.contains("Usage: janus-mcp"))
+
+        let oversized = "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"ping\",\"pad\":\""
+            + String(repeating: "a", count: JanusProtocolConstants.maxFrameBytes + 64)
+            + "\"}"
+
+        let lines = try runMCPSession(
+            binaryURL: mcpBinary,
+            socketPath: missingSocket,
+            requests: [
+                #"{"jsonrpc":"1.0","id":1,"method":"ping"}"#,
+                #"{"id":2,"method":"ping"}"#,
+                #"{"jsonrpc":"2.0","id":true,"method":"ping"}"#,
+                #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":[]}"#,
+                #"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nonexistent_tool","arguments":{}}}"#,
+                #"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"health","arguments":{"extra":1}}}"#,
+                #"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"ax.tree","arguments":{"target":"fixture-app","maxDepth":true}}}"#,
+                #"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"ax.tree","arguments":{"target":"fixture-app","maxNodes":true}}}"#,
+                #"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"ax.tree","arguments":{"target":"fixture-app","expectedGeneration":true}}}"#,
+                oversized,
+                #"{"jsonrpc":"2.0","id":9,"method":"ping"}"#,
+            ]
+        )
+
+        XCTAssertEqual(lines.count, 11)
+
+        // 0: jsonrpc "1.0" -> -32600
+        XCTAssertEqual((lines[0]["error"] as? [String: Any])?["code"] as? Int, -32600)
+        XCTAssertEqual(lines[0]["id"] as? Int, 1)
+
+        // 1: missing jsonrpc -> -32600
+        XCTAssertEqual((lines[1]["error"] as? [String: Any])?["code"] as? Int, -32600)
+        XCTAssertEqual(lines[1]["id"] as? Int, 2)
+
+        // 2: boolean id -> -32600 with id: null (never echo true)
+        XCTAssertEqual((lines[2]["error"] as? [String: Any])?["code"] as? Int, -32600)
+        XCTAssertTrue(lines[2]["id"] is NSNull)
+
+        // 3: non-object params -> -32602
+        XCTAssertEqual((lines[3]["error"] as? [String: Any])?["code"] as? Int, -32602)
+        XCTAssertEqual(lines[3]["id"] as? Int, 3)
+
+        // 4: unknown tool -> local -32602 (never forwarded to socket as HOST_UNAVAILABLE)
+        XCTAssertNil(lines[4]["result"])
+        XCTAssertEqual((lines[4]["error"] as? [String: Any])?["code"] as? Int, -32602)
+        XCTAssertEqual(lines[4]["id"] as? Int, 4)
+
+        // 5: unknown argument key -> -32602
+        XCTAssertEqual((lines[5]["error"] as? [String: Any])?["code"] as? Int, -32602)
+        XCTAssertEqual(lines[5]["id"] as? Int, 5)
+
+        // 6: maxDepth: true -> -32602
+        XCTAssertEqual((lines[6]["error"] as? [String: Any])?["code"] as? Int, -32602)
+        XCTAssertEqual(lines[6]["id"] as? Int, 6)
+
+        // 7: maxNodes: true -> -32602
+        XCTAssertEqual((lines[7]["error"] as? [String: Any])?["code"] as? Int, -32602)
+        XCTAssertEqual(lines[7]["id"] as? Int, 7)
+
+        // 8: expectedGeneration: true -> -32602
+        XCTAssertEqual((lines[8]["error"] as? [String: Any])?["code"] as? Int, -32602)
+        XCTAssertEqual(lines[8]["id"] as? Int, 8)
+
+        // 9: oversized line (> 1 MiB) -> -32600
+        XCTAssertEqual((lines[9]["error"] as? [String: Any])?["code"] as? Int, -32600)
+        XCTAssertTrue(lines[9]["id"] is NSNull)
+
+        // 10: resyncs cleanly and serves subsequent ping
+        XCTAssertEqual(lines[10]["id"] as? Int, 9)
+        XCTAssertNotNil(lines[10]["result"])
+    }
+
     private func locateMCPBinary() throws -> URL {
         // SwiftPM places built executables alongside the `.xctest` bundle.
         let bundleURL = Bundle(for: type(of: self)).bundleURL

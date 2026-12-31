@@ -9,14 +9,22 @@ import JanusProtocol
 import JanusTransport
 
 struct DaemonOptions: Sendable {
+    static let defaultAllowedPeerBundleIDs: Set<String> = [
+        "com.lixiaolai.janus.cli",
+        "com.lixiaolai.janus.mcp",
+    ]
+
     var daemonOnly: Bool = false
     var socketPath: String = JanusSocketPath.defaultPath
     var allowlistPath: String = JanusSocketPath.defaultAllowlistPath
     var auditLogPath: String = JanusSocketPath.defaultAuditLogPath
     var allowAdhocDev: Bool = false
+    var allowedPeerBundles: Set<String> = DaemonOptions.defaultAllowedPeerBundleIDs
 
     static func parse(arguments: [String]) -> DaemonOptions {
         var opts = DaemonOptions()
+        var customBundles: Set<String> = []
+        var sawCustomBundle = false
         var i = 1
         while i < arguments.count {
             let arg = arguments[i]
@@ -40,10 +48,19 @@ struct DaemonOptions: Sendable {
                     opts.auditLogPath = arguments[i + 1]
                     i += 1
                 }
+            case "--allow-peer-bundle":
+                if i + 1 < arguments.count {
+                    sawCustomBundle = true
+                    customBundles.insert(arguments[i + 1])
+                    i += 1
+                }
             default:
                 break
             }
             i += 1
+        }
+        if sawCustomBundle {
+            opts.allowedPeerBundles = customBundles
         }
         return opts
     }
@@ -63,7 +80,7 @@ enum RuntimeFactory {
         if options.allowAdhocDev {
             authenticator = DarwinPeerAuthenticator(mode: .allowAdhocDev(allowedUID: getuid()))
         } else {
-            authenticator = DarwinPeerAuthenticator(mode: .sameTeam(allowedBundleIDs: nil))
+            authenticator = DarwinPeerAuthenticator(mode: .sameTeam(allowedBundleIDs: options.allowedPeerBundles))
         }
 
         let tracker = LaunchGenerationTracker()
