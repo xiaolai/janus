@@ -89,7 +89,10 @@ struct JanusHostApp: App {
                 updaterController: updaterController
             )
         } label: {
-            MenuBarLabelView(openSettingsOnLaunch: options.openSettings)
+            MenuBarLabelView(
+                uiModel: uiModel,
+                openSettingsOnLaunch: options.openSettings
+            )
         }
         .menuBarExtraStyle(.menu)
 
@@ -98,7 +101,8 @@ struct JanusHostApp: App {
                 uiModel: uiModel,
                 updaterController: updaterController,
                 initialSection: options.initialSection,
-                initialShowAddTarget: options.openAddTarget
+                initialShowAddTarget: options.openAddTarget,
+                initialShowTOTPEnroll: options.openTOTPEnroll
             )
         }
         .windowToolbarStyle(.unified)
@@ -119,17 +123,31 @@ struct JanusHostApp: App {
 
 private struct MenuBarLabelView: View {
     @Environment(\.openWindow) private var openWindow
+    let uiModel: HostUIModel
     let openSettingsOnLaunch: Bool
     @State private var didHandleLaunchOpen = false
 
     var body: some View {
-        Label("Janus", systemImage: "lock.shield.fill")
-            .task {
-                guard openSettingsOnLaunch, !didHandleLaunchOpen else { return }
-                didHandleLaunchOpen = true
-                openWindow(id: "janus-host-status")
-                NSApplication.shared.activate()
+        let leaseCount = uiModel.activeElevationLeaseCount
+        Group {
+            if leaseCount > 0 {
+                Label {
+                    Text("Janus (\(leaseCount))")
+                        .monospacedDigit()
+                } icon: {
+                    Image(systemName: "lock.open.fill")
+                        .foregroundStyle(.orange)
+                }
+            } else {
+                Label("Janus", systemImage: "lock.shield.fill")
             }
+        }
+        .task {
+            guard openSettingsOnLaunch, !didHandleLaunchOpen else { return }
+            didHandleLaunchOpen = true
+            openWindow(id: "janus-host-status")
+            NSApplication.shared.activate()
+        }
     }
 }
 
@@ -142,6 +160,12 @@ private struct MenuBarContentView: View {
     var body: some View {
         Section {
             Text(uiModel.menuBarStatusText)
+
+            if uiModel.activeElevationLeaseCount > 0 {
+                Button("Revoke Elevation (\(uiModel.activeElevationLeaseCount))") {
+                    uiModel.revokeAllLeases()
+                }
+            }
 
             if let feedback = uiModel.policyFeedback, feedback.isError {
                 Text("Policy Error: \(feedback.text)")

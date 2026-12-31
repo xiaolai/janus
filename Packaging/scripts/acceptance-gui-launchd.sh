@@ -402,16 +402,29 @@ readiness = health_val.get("readiness") if isinstance(health_val, dict) else Non
 session_state = readiness.get("sessionState") if isinstance(readiness, dict) else None
 perms = readiness.get("permissions") if isinstance(readiness, dict) and isinstance(readiness.get("permissions"), dict) else {}
 ax_state = perms.get("Accessibility")
-ok_2 = rc == 0 and isinstance(health_data, dict) and health_data.get("ok") is True
+host_version = health_val.get("hostVersion") if isinstance(health_val, dict) else None
+totp_enrolled = health_val.get("totpEnrolled") if isinstance(health_val, dict) else None
+active_leases = health_val.get("activeElevationLeases") if isinstance(health_val, dict) else None
+ok_2 = (
+    rc == 0
+    and isinstance(health_data, dict)
+    and health_data.get("ok") is True
+    and host_version == "0.4.0"
+    and isinstance(totp_enrolled, bool)
+    and isinstance(active_leases, int)
+)
 checks["02_health"] = {
     "passed": ok_2,
     "rc": rc,
+    "host_version": host_version,
+    "totp_enrolled": totp_enrolled,
+    "active_elevation_leases": active_leases,
     "session_state": session_state,
     "accessibility_state": ax_state,
     "latency_ms": health_ms,
 }
 if not ok_2:
-    failures.append(f"02_health failed: rc={rc}")
+    failures.append(f"02_health failed: rc={rc} ver={host_version} totp={totp_enrolled} leases={active_leases}")
 
 # 3. Scenario 1: Ungranted TCC Proof (PERMISSION_REQUIRED + /usr/bin/log rc==0 + AUTHREQ_PROMPTING == 0)
 prompting_hits = None
@@ -790,6 +803,56 @@ checks["10_v030_launcher_check_list"] = {
 if not ok_10:
     failures.append("10_v030_launcher_check_list failed")
 
+# 11. v0.4.0 elevation.status, promptless tcc.inspect, and step-up fail-closed tcc.reset
+el_rc, el_data, _ = run_cli(["call", "elevation.status", "--socket", sock_path])
+el_payload = (el_data or {}).get("payload") if isinstance(el_data, dict) else None
+el_val = (el_payload or {}).get("value") if isinstance(el_payload, dict) else None
+el_ok = (
+    el_rc == 0
+    and isinstance(el_data, dict)
+    and el_data.get("ok") is True
+    and isinstance(el_payload, dict)
+    and el_payload.get("type") == "elevation_status"
+    and isinstance(el_val, dict)
+    and isinstance(el_val.get("totpEnrolled"), bool)
+    and isinstance(el_val.get("lockedOut"), bool)
+    and isinstance(el_val.get("activeLeases"), list)
+)
+
+tcc_rc, tcc_data, _ = run_cli(["call", "tcc.inspect", "--socket", sock_path])
+tcc_code = None
+if tcc_rc == 0 and isinstance(tcc_data, dict) and tcc_data.get("ok") is True:
+    tcc_payload = tcc_data.get("payload") or {}
+    tcc_val = tcc_payload.get("value") or {}
+    tcc_code = "OK"
+    tcc_ok = (tcc_payload.get("type") == "tcc_inspect" and tcc_val.get("readOnly") is True)
+else:
+    tcc_err = (tcc_data or {}).get("error") or {}
+    tcc_code = tcc_err.get("code")
+    tcc_ok = (tcc_rc == 11 and tcc_code == "PERMISSION_REQUIRED")
+
+reset_rc, reset_data, _ = run_cli(["call", "tcc.reset", "--socket", sock_path])
+reset_err = (reset_data or {}).get("error") or {}
+reset_code = reset_err.get("code")
+reset_ok = (
+    reset_rc in (10, 11)
+    and isinstance(reset_data, dict)
+    and reset_data.get("ok") is False
+    and reset_code in ("PERMISSION_REQUIRED", "POLICY_DENIED", "TARGET_DEGRADED")
+)
+
+ok_11 = el_ok and tcc_ok and reset_ok
+checks["11_v040_elevation_and_tcc"] = {
+    "passed": ok_11,
+    "elevation_status_ok": el_ok,
+    "tcc_inspect_ok": tcc_ok,
+    "tcc_inspect_code": tcc_code,
+    "tcc_reset_stepup_denied_ok": reset_ok,
+    "tcc_reset_code": reset_code,
+}
+if not ok_11:
+    failures.append(f"11_v040_elevation_and_tcc failed: el={el_ok} tcc={tcc_ok}({tcc_code}) reset={reset_ok}({reset_code})")
+
 # 6. Clean rollback: bootout + confirm launchctl print gone + HOST_UNAVAILABLE (exit 12)
 subprocess.run(["launchctl", "bootout", f"gui/{uid_val}/{host_label}"], capture_output=True, timeout=10.0)
 time.sleep(0.3)
@@ -818,7 +881,7 @@ receipt = {
     "bundle_id": "com.lixiaolai.janus.host",
     "session_state": session_state or "unknown",
     "result_code": "OK" if not failures else "FAIL",
-    "notes": "; ".join(failures) if failures else "all 10 gui launchd acceptance checks passed",
+    "notes": "; ".join(failures) if failures else "all 11 gui launchd acceptance checks passed",
     "checks": checks,
 }
 

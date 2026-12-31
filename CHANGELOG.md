@@ -2,6 +2,21 @@
 
 All notable changes to **Janus** are documented in this file.
 
+## [0.4.0] - 2026-12-31
+
+Opt-in Full Disk Access (`Privacy_AllFiles`), Keychain-locked RFC 6238 TOTP step-up leases, SIP-safe read-only TCC Orphan Cleaner, CLI/MCP parity, and pure macOS 26/27 SwiftUI Liquid Glass UI.
+
+### Added
+- **Expanded Rattle T2 proof & `opKind` `0..17` (`verification/policy`, `JanusProtocol`, `JanusPolicy`):** Proved host-scoped `tcc.inspect`, `tcc.orphans`, `tcc.reset`, `elevation.grant`, `elevation.status`, and `elevation.revoke` alongside the 6th `#[total]` `step_up_gate` invariant with 0 proof escapes and 0-divergence Swift replay.
+- **RFC 6238 TOTP & scoped elevation leases (`JanusHostCore`):** Pure-Foundation + CryptoKit `TOTPEngine` (6-digit, 30s, ±1 skew, constant-time compare, replay counter guard, 5-failure 300s lockout), `ElevationLeaseStore` (60–900s scoped leases with instant revocation), and ACL-locked `KeychainTOTPStore` (`com.lixiaolai.janus.totp`).
+- **SIP-safe read-only TCC Orphan Cleaner (`JanusCapabilityTCC`):** Promptless `FullDiskAccessProbe`, strictly `SQLITE_OPEN_READONLY` `TCCDatabaseReader` classifying `orphan`, `signature_drift`, `adhoc_ephemeral`, and `active` entries, plus single-target `/usr/bin/tccutil` argv-only reset guarded by `StepUpGate` and a strict Apple `kTCCService*` allowlist.
+- **CLI & MCP parity (`janus`, `janus-mcp`):** Added `janus tcc inspect|orphans|reset` and `janus elevate grant|status|revoke` subcommands and matching MCP tools while keeping zero UI/TCC/SQLite linkage in thin client binaries.
+- **Pure macOS 26/27 SwiftUI Liquid Glass UI (`JanusHostApp`):** Added 5th `Permissions` row (`Full Disk Access (Optional)`), `TCC Cleaner` sidebar pane (with `--tcc-fixture-db <path>` read-only preview and step-up `.confirmationDialog`), `Step-Up Auth` sidebar pane (with `CIQRCodeGenerator` QR enrollment sheet via `--open-totp-enroll` and active leases manager), and elevated `MenuBarExtra` status with 1-click `Revoke Elevation`.
+
+### Changed & Hardened
+- **Zero-secret & read-only guarantees:** Never logs raw TOTP codes or Base32 seeds; never mutates `TCC.db` or invokes unscoped `tccutil reset` via RPC; path-only rows return explicit System Settings URLs cleanly.
+- **Version bump & CI parity:** Updated `VERSION`, `JanusVersion.current`, and `Packaging/Info.plist` to `0.4.0` (build `5`), and added `0.4.0` health, `elevation.status`, and promptless `tcc.inspect` checks to `Packaging/scripts/tart-ci.sh` and `Packaging/scripts/acceptance-gui-launchd.sh`.
+
 ## [0.3.0] - 2026-12-31
 
 Policy isolation, workspace/input/socket/launcher hardening, CLI onboarding, MCP capture parity, and native `JanusHost.app` UX polish.

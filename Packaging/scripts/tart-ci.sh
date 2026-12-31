@@ -355,6 +355,7 @@ SYNTHETIC_INPUT_JSON='{"ok":false,"hv_vmm_present":null,"result_code":null,"deta
 FLOCK_JSON='{"ok":false,"second_rc":null,"socket_intact":false,"primary_health_ok":false}'
 CLI_ONBOARDING_JSON='{"ok":false,"help_ok":false,"allowlist_init_ok":false,"allowlist_add_ok":false,"allowlist_check_ok":false,"doctor_ok":false}'
 WINDOWS_CAPTURE_JSON='{"ok":false,"windows_list_ok":false,"windows_list_code":null,"capture_out_ok":false,"capture_code":null}'
+V040_JSON='{"ok":false,"version_ok":false,"health_fields_ok":false,"elevation_status_ok":false,"tcc_inspect_ok":false,"tcc_inspect_code":null,"tcc_reset_stepup_denied_ok":false}'
 
 if [[ "${AQUA_OK}" -eq 1 ]]; then
   SOCK_PATH="${WORK_DIR}/c.sock"
@@ -759,6 +760,75 @@ print(json.dumps(res))
 PY
 )"
 
+    V040_JSON="$(python3 - "${CLI_BIN}" "${SOCK_PATH}" <<'PY'
+import json, subprocess, sys
+cli_bin, sock_path = sys.argv[1:3]
+res = {
+    "ok": False,
+    "version_ok": False,
+    "health_fields_ok": False,
+    "elevation_status_ok": False,
+    "tcc_inspect_ok": False,
+    "tcc_inspect_code": None,
+    "tcc_reset_stepup_denied_ok": False,
+}
+try:
+    ph = subprocess.run([cli_bin, "health", "--socket", sock_path], capture_output=True, text=True, timeout=10.0)
+    oh = json.loads(ph.stdout.strip()) if ph.stdout.strip() else {}
+    hval = (oh.get("payload") or {}).get("value") or {}
+    res["version_ok"] = (ph.returncode == 0 and hval.get("hostVersion") == "0.4.0")
+    res["health_fields_ok"] = (
+        isinstance(hval.get("totpEnrolled"), bool)
+        and isinstance(hval.get("activeElevationLeases"), int)
+    )
+
+    pe = subprocess.run([cli_bin, "call", "elevation.status", "--socket", sock_path], capture_output=True, text=True, timeout=10.0)
+    oe = json.loads(pe.stdout.strip()) if pe.stdout.strip() else {}
+    epayload = oe.get("payload") or {}
+    eval_obj = epayload.get("value") or {}
+    res["elevation_status_ok"] = (
+        pe.returncode == 0
+        and oe.get("ok") is True
+        and epayload.get("type") == "elevation_status"
+        and isinstance(eval_obj.get("totpEnrolled"), bool)
+        and isinstance(eval_obj.get("lockedOut"), bool)
+        and isinstance(eval_obj.get("activeLeases"), list)
+    )
+
+    pt = subprocess.run([cli_bin, "call", "tcc.inspect", "--socket", sock_path], capture_output=True, text=True, timeout=10.0)
+    ot = json.loads(pt.stdout.strip()) if pt.stdout.strip() else {}
+    if pt.returncode == 0 and ot.get("ok") is True:
+        tpayload = ot.get("payload") or {}
+        tval = tpayload.get("value") or {}
+        res["tcc_inspect_code"] = "OK"
+        res["tcc_inspect_ok"] = (tpayload.get("type") == "tcc_inspect" and tval.get("readOnly") is True)
+    else:
+        et = ot.get("error") or {}
+        res["tcc_inspect_code"] = et.get("code")
+        res["tcc_inspect_ok"] = (pt.returncode == 11 and et.get("code") == "PERMISSION_REQUIRED")
+
+    pr = subprocess.run([cli_bin, "call", "tcc.reset", "--socket", sock_path], capture_output=True, text=True, timeout=10.0)
+    or_obj = json.loads(pr.stdout.strip()) if pr.stdout.strip() else {}
+    er = or_obj.get("error") or {}
+    res["tcc_reset_stepup_denied_ok"] = (
+        pr.returncode in (10, 11)
+        and or_obj.get("ok") is False
+        and er.get("code") in ("PERMISSION_REQUIRED", "POLICY_DENIED", "TARGET_DEGRADED")
+    )
+
+    res["ok"] = bool(
+        res["version_ok"]
+        and res["health_fields_ok"]
+        and res["elevation_status_ok"]
+        and res["tcc_inspect_ok"]
+        and res["tcc_reset_stepup_denied_ok"]
+    )
+except Exception:
+    pass
+print(json.dumps(res))
+PY
+)"
+
     TCC_JSON="$(python3 - <<'PY'
 import json, subprocess
 res = {"rc": None, "timed_out": False, "prompts": None}
@@ -906,14 +976,15 @@ python3 - \
   "${SYNTHETIC_INPUT_JSON}" \
   "${FLOCK_JSON}" \
   "${CLI_ONBOARDING_JSON}" \
-  "${WINDOWS_CAPTURE_JSON}" <<'PY'
+  "${WINDOWS_CAPTURE_JSON}" \
+  "${V040_JSON}" <<'PY'
 import json, sys
 (
     os_ver, os_build, kc, cs_ok, agent_raw, aqua_ok,
     lc_ok, h_ok, ug_ok, mcp_ok, peer_raw, rb_ok, prompts, tcc_rc, tcc_to, btm_raw,
     sm_raw, attr_raw, ae_raw, ws_raw, launcher_raw, input_raw,
-    flock_raw, cli_onboard_raw, win_cap_raw
-) = sys.argv[1:26]
+    flock_raw, cli_onboard_raw, win_cap_raw, v040_raw
+) = sys.argv[1:27]
 def load_obj(raw, default):
     try:
         val = json.loads(raw)
@@ -932,6 +1003,7 @@ input_obj = load_obj(input_raw, {"ok": False})
 flock_obj = load_obj(flock_raw, {"ok": False})
 cli_onboard_obj = load_obj(cli_onboard_raw, {"ok": False})
 win_cap_obj = load_obj(win_cap_raw, {"ok": False})
+v040_obj = load_obj(v040_raw, {"ok": False})
 tcc_rc_val = int(tcc_rc) if tcc_rc != "" else None
 prompts_val = int(prompts) if prompts != "" else None
 out = {
@@ -967,6 +1039,7 @@ out = {
     "flock_singleton": flock_obj,
     "cli_onboarding": cli_onboard_obj,
     "windows_and_capture": win_cap_obj,
+    "v040_stepup_and_tcc": v040_obj,
 }
 print(json.dumps(out))
 PY
@@ -1036,6 +1109,7 @@ else:
         (guest.get("flock_singleton") or {}).get("ok") is True,
         (guest.get("cli_onboarding") or {}).get("ok") is True,
         (guest.get("windows_and_capture") or {}).get("ok") is True,
+        (guest.get("v040_stepup_and_tcc") or {}).get("ok") is True,
     ])
     result_code = "OK" if all_ok else "FAIL"
 

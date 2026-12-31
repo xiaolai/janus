@@ -22,6 +22,8 @@ enum JanusSidebarSection: String, CaseIterable, Identifiable, Hashable, Sendable
     case overview
     case allowlist
     case permissions
+    case tccCleaner
+    case stepUpAuth
     case service
 
     var id: String { rawValue }
@@ -34,6 +36,10 @@ enum JanusSidebarSection: String, CaseIterable, Identifiable, Hashable, Sendable
             return "Allowlist"
         case .permissions:
             return "Permissions"
+        case .tccCleaner:
+            return "TCC Cleaner"
+        case .stepUpAuth:
+            return "Step-Up Auth"
         case .service:
             return "Service & Updates"
         }
@@ -47,6 +53,10 @@ enum JanusSidebarSection: String, CaseIterable, Identifiable, Hashable, Sendable
             return "list.bullet.rectangle.portrait"
         case .permissions:
             return "hand.raised"
+        case .tccCleaner:
+            return "shield.checkered"
+        case .stepUpAuth:
+            return "person.badge.key"
         case .service:
             return "gearshape.2"
         }
@@ -60,6 +70,10 @@ enum JanusSidebarSection: String, CaseIterable, Identifiable, Hashable, Sendable
             return .allowlist
         case "permissions":
             return .permissions
+        case "tcc-cleaner", "tcc_cleaner", "tcccleaner", "tcc":
+            return .tccCleaner
+        case "step-up-auth", "step_up_auth", "stepup", "step-up", "auth":
+            return .stepUpAuth
         case "service", "updates", "service-updates":
             return .service
         default:
@@ -77,7 +91,9 @@ struct DaemonOptions: Sendable {
     var daemonOnly: Bool = false
     var openSettings: Bool = false
     var openAddTarget: Bool = false
+    var openTOTPEnroll: Bool = false
     var initialSection: JanusSidebarSection = .overview
+    var tccFixtureDBPath: String? = nil
     var agentAction: AgentAction? = nil
     var socketPath: String = JanusSocketPath.defaultPath
     var allowlistPath: String = JanusSocketPath.defaultAllowlistPath
@@ -113,6 +129,17 @@ struct DaemonOptions: Sendable {
                 opts.openAddTarget = true
                 if !sawExplicitSection {
                     opts.initialSection = .allowlist
+                }
+            case "--open-totp-enroll":
+                opts.openSettings = true
+                opts.openTOTPEnroll = true
+                if !sawExplicitSection {
+                    opts.initialSection = .stepUpAuth
+                }
+            case "--tcc-fixture-db":
+                if i + 1 < arguments.count {
+                    opts.tccFixtureDBPath = arguments[i + 1]
+                    i += 1
                 }
             case "--agent-status":
                 opts.agentAction = .status
