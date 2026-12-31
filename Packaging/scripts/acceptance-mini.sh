@@ -470,22 +470,46 @@ if not ok_5:
         f"err_code={err_code} expected_code={expected_code} ax={ax_permission_state} session={reported_session_state}"
     )
 
-# 6. Audit canary redaction check
-canary = "JANUS_CANARY_" + secrets.token_hex(12)
-_, _, _, _, _ = run_cli(
-    ["call", "test_window.title", "--target", canary, "--socket", sock_path],
-    extra_env={"JANUS_SECRET_CANARY": canary},
-    timeout=6.0,
-)
-audit_text = ""
+# 6. Audit canary redaction check (with positive control confirming audit log grew)
+pre_lines = 0
 if os.path.exists(audit_log):
     with open(audit_log, "r", encoding="utf-8", errors="replace") as fh:
+        pre_lines = len(fh.read().splitlines())
+canary = "JANUS_CANARY_" + secrets.token_hex(12)
+rc6, out6, err6, data6, ms6 = run_cli(
+    ["call", "test_window.title", "--target", canary, "--socket", sock_path],
+    timeout=6.0,
+)
+err_code_6 = ((data6 or {}).get("error") or {}).get("code") if isinstance(data6, dict) else None
+audit_exists = os.path.exists(audit_log)
+audit_text = ""
+post_lines = 0
+if audit_exists:
+    with open(audit_log, "r", encoding="utf-8", errors="replace") as fh:
         audit_text = fh.read()
+        post_lines = len(audit_text.splitlines())
+audit_lines_added = post_lines - pre_lines
 canary_hits = audit_text.count(canary)
-ok_6 = canary_hits == 0
-checks["06_audit_canary_redaction"] = {"passed": ok_6, "canary_hits": canary_hits}
+ok_6 = (
+    audit_exists
+    and rc6 == 10
+    and err_code_6 == "POLICY_DENIED"
+    and audit_lines_added >= 1
+    and canary_hits == 0
+)
+checks["06_audit_canary_redaction"] = {
+    "passed": ok_6,
+    "rc": rc6,
+    "error_code": err_code_6,
+    "audit_exists": audit_exists,
+    "audit_lines_added": audit_lines_added,
+    "canary_hits": canary_hits,
+    "latency_ms": ms6,
+}
 if not ok_6:
-    failures.append(f"06_audit_canary_redaction failed: hits={canary_hits}")
+    failures.append(
+        f"06_audit_canary_redaction failed: rc={rc6} err_code={err_code_6} exists={audit_exists} added={audit_lines_added} hits={canary_hits}"
+    )
 
 fds_after, threads_after = measure_process_counts(host_pid)
 fds_delta = (fds_after - fds_before) if (fds_before is not None and fds_after is not None) else None

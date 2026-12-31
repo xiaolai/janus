@@ -98,7 +98,7 @@ let package = Package(
         ),
         .testTarget(
             name: "JanusHostCoreTests",
-            dependencies: ["JanusHostCore", "JanusProtocol", "JanusPolicy", "JanusTransport"]
+            dependencies: ["JanusHostCore", "JanusCapabilityCapture", "JanusProtocol", "JanusPolicy", "JanusTransport"]
         ),
         .testTarget(
             name: "JanusMCPTests",
