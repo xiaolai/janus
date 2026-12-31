@@ -239,15 +239,18 @@ struct TOTPEnrollmentSheet: View {
                 }
 
                 Section("Manual Setup Key") {
-                    HStack(spacing: JanusHostTokens.spacingMD) {
-                        if isSecretRevealed {
-                            TextField("Manual Secret", text: .constant(enrollment.secretBase32))
-                                .font(.callout.monospaced())
-                                .textSelection(.enabled)
-                        } else {
-                            SecureField("Manual Secret", text: .constant(enrollment.secretBase32))
-                                .disabled(true)
+                    HStack(spacing: JanusHostTokens.spacingLG) {
+                        Group {
+                            if isSecretRevealed {
+                                TextField("Manual Secret", text: .constant(enrollment.secretBase32))
+                                    .font(.callout.monospaced())
+                                    .textSelection(.enabled)
+                            } else {
+                                SecureField("Manual Secret", text: .constant(enrollment.secretBase32))
+                                    .disabled(true)
+                            }
                         }
+                        .padding(.trailing, JanusHostTokens.spacingSM)
 
                         Button {
                             isSecretRevealed.toggle()
@@ -272,6 +275,7 @@ struct TOTPEnrollmentSheet: View {
                     )
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
 
                 Section("Verify Enrollment") {
@@ -280,6 +284,7 @@ struct TOTPEnrollmentSheet: View {
                     Text("Confirm one 6-digit code from your authenticator app to save the secret. Cancelling discards this key without modifying your Keychain.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 if let errorMessage {

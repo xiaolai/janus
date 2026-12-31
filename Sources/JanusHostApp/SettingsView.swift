@@ -321,9 +321,10 @@ struct HostWorkspaceView: View {
         if let capabilities = uiModel.health?.readiness?.capabilities, !capabilities.isEmpty {
             Section("Capabilities") {
                 ForEach(capabilities, id: \.name) { cap in
+                    let display = capabilityDisplay(for: cap)
                     LabeledContent {
-                        Text(JanusCopyHelpers.humanizeCapabilityStatus(cap.status))
-                            .foregroundStyle(JanusCopyHelpers.capabilityColor(cap.status))
+                        Text(display.text)
+                            .foregroundStyle(display.color)
                     } label: {
                         HStack(alignment: .firstTextBaseline, spacing: JanusHostTokens.spacingMD) {
                             Text(JanusOperationDisplay.title(for: cap.name))
@@ -335,6 +336,25 @@ struct HostWorkspaceView: View {
                 }
             }
         }
+    }
+
+    private func capabilityDisplay(for cap: CapabilityStatus) -> (text: String, color: Color) {
+        if cap.name == JanusOperation.tccReset && cap.status == "ready" {
+            if uiModel.elevationStatus.lockedOut {
+                return ("Locked Out", .red)
+            }
+            if uiModel.activeElevationLeaseCount > 0 {
+                return ("Lease Active", .green)
+            }
+            if uiModel.elevationStatus.totpEnrolled {
+                return ("Step-Up Ready", .green)
+            }
+            return ("Step-Up Required", .secondary)
+        }
+        return (
+            JanusCopyHelpers.humanizeCapabilityStatus(cap.status),
+            JanusCopyHelpers.capabilityColor(cap.status)
+        )
     }
 
     // MARK: - Allowlist Sections
