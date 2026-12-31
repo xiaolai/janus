@@ -10,23 +10,23 @@ final class CaptureCapabilityProviderTests: XCTestCase {
     func testMapCaptureErrorClassifiesUserDeclinedAndNonHangErrors() {
         let declined = NSError(domain: SCStreamErrorDomain, code: -3801)
         let mappedDeclined = CaptureCapabilityProvider.mapCaptureError(declined)
-        XCTAssertEqual(mappedDeclined.code, .permissionRequired)
-        XCTAssertEqual(mappedDeclined.service, "ScreenCapture")
-        XCTAssertEqual(mappedDeclined.detailCode, "sck_user_declined")
+        XCTAssertEqual(mappedDeclined.error.code, .permissionRequired)
+        XCTAssertEqual(mappedDeclined.error.service, "ScreenCapture")
+        XCTAssertEqual(mappedDeclined.error.detailCode, "sck_user_declined")
         XCTAssertFalse(mappedDeclined.isHangFailure)
 
         // Stale cached window or ordinary SCK error must NEVER trip the circuit breaker as a hang.
         let staleWindow = NSError(domain: SCStreamErrorDomain, code: -3805)
         let mappedStale = CaptureCapabilityProvider.mapCaptureError(staleWindow)
-        XCTAssertEqual(mappedStale.code, .targetUnavailable)
-        XCTAssertEqual(mappedStale.service, "ScreenCapture")
-        XCTAssertEqual(mappedStale.detailCode, "sck_error_-3805")
+        XCTAssertEqual(mappedStale.error.code, .targetUnavailable)
+        XCTAssertEqual(mappedStale.error.service, "ScreenCapture")
+        XCTAssertEqual(mappedStale.error.detailCode, "sck_error_-3805")
         XCTAssertFalse(mappedStale.isHangFailure)
 
         let other = NSError(domain: "com.example.capture", code: 42)
         let mappedOther = CaptureCapabilityProvider.mapCaptureError(other)
-        XCTAssertEqual(mappedOther.code, .targetUnavailable)
-        XCTAssertEqual(mappedOther.detailCode, "sck_error_42")
+        XCTAssertEqual(mappedOther.error.code, .targetUnavailable)
+        XCTAssertEqual(mappedOther.error.detailCode, "sck_error_42")
         XCTAssertFalse(mappedOther.isHangFailure)
     }
 
