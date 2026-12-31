@@ -39,8 +39,24 @@ OP_INPUT_SEND = 8
 OP_WINDOWS_LIST = 9
 OP_WORKSPACE_LIST = 10
 OP_WORKSPACE_STAT = 11
-OP_UNKNOWN_FIRST = 12
-HEADLESS_OPS = frozenset({OP_WORKSPACE_READ, OP_WORKSPACE_WRITE, OP_WORKSPACE_LIST, OP_WORKSPACE_STAT})
+OP_TCC_INSPECT = 12
+OP_TCC_ORPHANS = 13
+OP_TCC_RESET = 14
+OP_ELEVATION_GRANT = 15
+OP_ELEVATION_STATUS = 16
+OP_ELEVATION_REVOKE = 17
+OP_UNKNOWN_FIRST = 18
+HEADLESS_NO_TCC_OPS = frozenset({
+    OP_WORKSPACE_READ,
+    OP_WORKSPACE_WRITE,
+    OP_WORKSPACE_LIST,
+    OP_WORKSPACE_STAT,
+    OP_TCC_RESET,
+    OP_ELEVATION_GRANT,
+    OP_ELEVATION_STATUS,
+    OP_ELEVATION_REVOKE,
+})
+HEADLESS_FDA_OPS = frozenset({OP_TCC_INSPECT, OP_TCC_ORPHANS})
 GUI_OPS = frozenset({OP_TEST_WINDOW_TITLE, OP_AX_TREE, OP_CAPTURE, OP_APPLE_EVENTS_QUERY, OP_INPUT_SEND, OP_WINDOWS_LIST})
 
 # session_state constants
@@ -73,7 +89,7 @@ RDY_APPROVAL_EXPIRING = 4
 RDY_DEGRADED = 5
 
 U64_MAX = (1 << 64) - 1
-MACHINES = ["policy", "circuit", "admission", "identity", "readiness"]
+MACHINES = ["policy", "circuit", "admission", "identity", "readiness", "step_up"]
 
 
 def ref_policy_eval(peer_ok, req_valid, op_kind, target_allowed, session_state, tcc_state):
@@ -89,8 +105,14 @@ def ref_policy_eval(peer_ok, req_valid, op_kind, target_allowed, session_state, 
         return (0, ERR_POLICY_DENIED, 0)
     if session_state > SES_GUI_ABSENT:
         return (0, ERR_INVALID_REQUEST, 0)
-    if op_kind in HEADLESS_OPS:
+    if op_kind in HEADLESS_NO_TCC_OPS:
         return (1, ERR_OK, 0)
+    if op_kind in HEADLESS_FDA_OPS:
+        if tcc_state == TCC_GRANTED:
+            return (1, ERR_OK, 0)
+        if tcc_state == TCC_REQUIRED:
+            return (0, ERR_PERMISSION_REQUIRED, 0)
+        return (0, ERR_PERMISSION_UNKNOWN, 0)
     if session_state == SES_GUI_ABSENT:
         return (0, ERR_GUI_ABSENT, 0)
     if session_state == SES_LOCKED_AQUA:
@@ -176,13 +198,29 @@ def ref_readiness_step(session_state, ax_trust, sck_state, open_breakers):
     return (RDY_READY, 1, 0)
 
 
+def ref_step_up_gate(requires_step_up, totp_enrolled, locked_out, lease_valid, totp_valid):
+    if requires_step_up == 0:
+        return (1, ERR_OK)
+    if requires_step_up >= 2:
+        return (0, ERR_INVALID_REQUEST)
+    if totp_enrolled != 1:
+        return (0, ERR_PERMISSION_REQUIRED)
+    if locked_out != 0:
+        return (0, ERR_TARGET_DEGRADED)
+    if lease_valid >= 2 or totp_valid >= 2:
+        return (0, ERR_INVALID_REQUEST)
+    if lease_valid == 1 or totp_valid == 1:
+        return (1, ERR_OK)
+    return (0, ERR_POLICY_DENIED)
+
+
 def build_cases():
     cases = []
 
-    # policy_eval: 2 * 2 * 13 * 2 * 3 * 5 + 12 sentinels = 1572
+    # policy_eval: 2 * 2 * 19 * 2 * 3 * 5 + 16 sentinels = 2296
     for peer_ok in range(2):
         for req_valid in range(2):
-            for op_kind in range(13):
+            for op_kind in range(19):
                 for target_allowed in range(2):
                     for session_state in range(3):
                         for tcc_state in range(5):
@@ -191,16 +229,20 @@ def build_cases():
     for inp in (
         [2, 1, 0, 1, 0, 0],
         [1, 2, 0, 1, 0, 0],
-        [1, 1, 13, 1, 0, 0],
+        [1, 1, 19, 1, 0, 0],
         [1, 1, 2, 2, 0, 0],
         [1, 1, 2, 1, 3, 0],
         [1, 1, 6, 1, 3, 0],
+        [1, 1, 12, 1, 3, 0],
+        [1, 1, 14, 1, 3, 0],
+        [1, 1, 12, 1, 0, 5],
+        [1, 1, 13, 1, 2, 5],
         [1, 1, 2, 1, 0, 5],
         [1, 1, 4, 1, 0, 5],
         [1, 1, 5, 1, 0, 5],
         [1, 1, 8, 1, 0, 5],
         [1, 1, 9, 1, 0, 5],
-        [2, 2, 19, 2, 9, 9],
+        [2, 2, 25, 2, 9, 9],
     ):
         cases.append(("policy", inp, list(ref_policy_eval(*inp))))
 
@@ -224,8 +266,8 @@ def build_cases():
     ):
         cases.append(("circuit", inp, list(ref_circuit_step(*inp))))
 
-    # admission_gate: 14 * 3 * 4 = 168
-    for op_kind in range(14):
+    # admission_gate: 20 * 3 * 4 = 240
+    for op_kind in range(20):
         for in_flight in range(3):
             for cb_state in range(4):
                 inp = [op_kind, in_flight, cb_state]
@@ -246,6 +288,15 @@ def build_cases():
                 for open_breakers in range(3):
                     inp = [session_state, ax_trust, sck_state, open_breakers]
                     cases.append(("readiness", inp, list(ref_readiness_step(*inp))))
+
+    # step_up_gate: 3^5 = 243 (exhaustive 0/1/2 sentinels)
+    for requires_step_up in range(3):
+        for totp_enrolled in range(3):
+            for locked_out in range(3):
+                for lease_valid in range(3):
+                    for totp_valid in range(3):
+                        inp = [requires_step_up, totp_enrolled, locked_out, lease_valid, totp_valid]
+                        cases.append(("step_up", inp, list(ref_step_up_gate(*inp))))
 
     return cases
 
@@ -272,8 +323,15 @@ def verify_oracle_invariants(cases):
                     assert (allowed, err) == (0, ERR_POLICY_DENIED)
                 elif session_state > 2:
                     assert (allowed, err) == (0, ERR_INVALID_REQUEST)
-                elif op_kind in HEADLESS_OPS:
+                elif op_kind in HEADLESS_NO_TCC_OPS:
                     assert (allowed, err) == (1, ERR_OK)
+                elif op_kind in HEADLESS_FDA_OPS:
+                    if tcc_state == 0:
+                        assert (allowed, err) == (1, ERR_OK)
+                    elif tcc_state == 1:
+                        assert (allowed, err) == (0, ERR_PERMISSION_REQUIRED)
+                    else:
+                        assert (allowed, err) == (0, ERR_PERMISSION_UNKNOWN)
                 elif session_state == 2:
                     assert (allowed, err) == (0, ERR_GUI_ABSENT)
                 elif session_state == 1:
@@ -359,6 +417,25 @@ def verify_oracle_invariants(cases):
                 assert (st, rax, rcap) == (RDY_READY, 1, 1)
             else:
                 assert (st, rax, rcap) == (RDY_READY, 1, 0)
+        elif kind == "step_up":
+            req_su, enrolled, locked, lease_ok, totp_ok = inp
+            allowed, err = out
+            assert allowed in (0, 1) and 0 <= err <= 15
+            assert (allowed == 1) == (err == ERR_OK)
+            if req_su == 0:
+                assert (allowed, err) == (1, ERR_OK)
+            elif req_su >= 2:
+                assert (allowed, err) == (0, ERR_INVALID_REQUEST)
+            elif enrolled != 1:
+                assert (allowed, err) == (0, ERR_PERMISSION_REQUIRED)
+            elif locked != 0:
+                assert (allowed, err) == (0, ERR_TARGET_DEGRADED)
+            elif lease_ok >= 2 or totp_ok >= 2:
+                assert (allowed, err) == (0, ERR_INVALID_REQUEST)
+            elif lease_ok == 1 or totp_ok == 1:
+                assert (allowed, err) == (1, ERR_OK)
+            else:
+                assert (allowed, err) == (0, ERR_POLICY_DENIED)
 
     # Explicit boundary & negative-control spot checks.
     assert ref_policy_eval(0, 1, 0, 1, 0, 0) == (0, ERR_PEER_REJECTED, 0)
@@ -376,6 +453,22 @@ def verify_oracle_invariants(cases):
     assert ref_policy_eval(1, 1, OP_WORKSPACE_LIST, 1, 1, TCC_UNKNOWN) == (1, ERR_OK, 0)
     assert ref_policy_eval(1, 1, OP_WORKSPACE_STAT, 1, 2, TCC_PICKER_STALLED) == (1, ERR_OK, 0)
     assert ref_policy_eval(1, 1, OP_UNKNOWN_FIRST, 1, 0, 0) == (0, ERR_POLICY_DENIED, 0)
+    assert ref_policy_eval(1, 1, OP_TCC_INSPECT, 1, 2, TCC_GRANTED) == (1, ERR_OK, 0)
+    assert ref_policy_eval(1, 1, OP_TCC_ORPHANS, 1, 2, TCC_REQUIRED) == (0, ERR_PERMISSION_REQUIRED, 0)
+    assert ref_policy_eval(1, 1, OP_TCC_INSPECT, 1, 0, TCC_EXPIRING) == (0, ERR_PERMISSION_UNKNOWN, 0)
+    assert ref_policy_eval(1, 1, OP_TCC_ORPHANS, 1, 0, TCC_UNKNOWN) == (0, ERR_PERMISSION_UNKNOWN, 0)
+    assert ref_policy_eval(1, 1, OP_TCC_RESET, 1, 2, TCC_UNKNOWN) == (1, ERR_OK, 0)
+    assert ref_policy_eval(1, 1, OP_ELEVATION_GRANT, 1, 2, TCC_REQUIRED) == (1, ERR_OK, 0)
+    assert ref_policy_eval(1, 1, OP_ELEVATION_STATUS, 1, 2, TCC_UNKNOWN) == (1, ERR_OK, 0)
+    assert ref_policy_eval(1, 1, OP_ELEVATION_REVOKE, 1, 1, TCC_REQUIRED) == (1, ERR_OK, 0)
+    assert ref_step_up_gate(0, 0, 1, 0, 0) == (1, ERR_OK)
+    assert ref_step_up_gate(1, 0, 0, 1, 1) == (0, ERR_PERMISSION_REQUIRED)
+    assert ref_step_up_gate(1, 1, 1, 1, 1) == (0, ERR_TARGET_DEGRADED)
+    assert ref_step_up_gate(1, 1, 0, 1, 0) == (1, ERR_OK)
+    assert ref_step_up_gate(1, 1, 0, 0, 1) == (1, ERR_OK)
+    assert ref_step_up_gate(1, 1, 0, 0, 0) == (0, ERR_POLICY_DENIED)
+    assert ref_step_up_gate(1, 1, 0, 2, 1) == (0, ERR_INVALID_REQUEST)
+    assert ref_step_up_gate(2, 1, 0, 1, 1) == (0, ERR_INVALID_REQUEST)
     assert ref_circuit_step(CB_CLOSED, CEV_HANG_FAILURE, 2, 3, 0) == (1, CB_OPEN, 3, ERR_OK)
     assert ref_circuit_step(CB_CLOSED, CEV_HANG_FAILURE, 0, 0, 0) == (0, CB_OPEN, 0, ERR_TARGET_DEGRADED)
     assert ref_circuit_step(CB_OPEN, CEV_TICK, 3, 3, 0) == (1, CB_OPEN, 3, ERR_TARGET_DEGRADED)

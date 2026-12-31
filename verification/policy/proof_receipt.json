@@ -1,18 +1,19 @@
 {
-  "cases": 2432,
+  "cases": 3471,
   "counts": {
-    "admission": 168,
+    "admission": 240,
     "circuit": 368,
     "identity": 108,
-    "policy": 1572,
-    "readiness": 216
+    "policy": 2296,
+    "readiness": 216,
+    "step_up": 243
   },
   "inputs": {
     "BUILD.bazel": "c076eb5b7109d9fa211ec14c4a8d8711145f6dc1af9bbc820c0b59820060b314",
-    "oracle.py": "6efb536e04d57395c42e92f3b2266fc6ad35cae9103c3bc3239c921c2f106938",
+    "oracle.py": "cd9d40fd7c3bfbbc6b34e4198cbbecfc61154aa1f8094482e225a6c194f04641",
     "proofs/Lib.antt": "b510b8cf4edabe0bf22d3006b57470800382f56961590e5572493810c38efc7d",
-    "prove.py": "8b310b9d67a8dedf826b4fc91ad25c61620d6b55c10336f30e7d4f8077d26080",
-    "src/main.rt": "ef9a92e096e478266c0365927371c22b8d8c33bc60c51507534cd6546244739b"
+    "prove.py": "13cc020f7edd31320daa7f265c0104b1422983a26f28a4bda371dda4b1aaff92",
+    "src/main.rt": "4f985e802d340c9440c87cce220532538aff49c6b8f47623e05ae6e0739f3c7a"
   },
   "negative_controls": [
     {
@@ -40,9 +41,15 @@
       "rejected": true
     },
     {
-      "clause": "12 \u2264 op_kind",
+      "clause": "op_kind \u2261 12",
       "function": "policy_eval",
-      "name": "policy_unknown_op12_allowed",
+      "name": "policy_tcc_inspect_allowed_without_fda",
+      "rejected": true
+    },
+    {
+      "clause": "18 \u2264 op_kind",
+      "function": "policy_eval",
+      "name": "policy_unknown_op18_allowed",
       "rejected": true
     },
     {
@@ -68,14 +75,32 @@
       "function": "readiness_step",
       "name": "readiness_capture_without_ax",
       "rejected": true
+    },
+    {
+      "clause": "totp_enrolled \u2261 0",
+      "function": "step_up_gate",
+      "name": "step_up_unenrolled_bypass",
+      "rejected": true
+    },
+    {
+      "clause": "1 \u2264 locked_out",
+      "function": "step_up_gate",
+      "name": "step_up_lockout_bypass",
+      "rejected": true
+    },
+    {
+      "clause": "totp_valid \u2261 0",
+      "function": "step_up_gate",
+      "name": "step_up_missing_factor_bypass",
+      "rejected": true
     }
   ],
   "oracle_passed": true,
-  "postconditions": 72,
+  "postconditions": 87,
   "proof_escapes": 0,
   "prover_available": true,
   "rattle_sha": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
   "result": "PROVED",
-  "total_functions": 5,
-  "vectors_sha256": "3e5c5cdbd5dd363cc6bf02936df1626d6c43ad4489029e92c22234883da9e90b"
+  "total_functions": 6,
+  "vectors_sha256": "81d5bad47d3c522b8629e90a0afe7e6b0f8c9362873ee8f370a224d5eb30bc80"
 }

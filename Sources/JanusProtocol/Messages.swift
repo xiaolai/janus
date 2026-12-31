@@ -14,6 +14,12 @@ public enum JanusOperation {
     public static let windowsList = "windows.list"
     public static let workspaceList = "workspace.list"
     public static let workspaceStat = "workspace.stat"
+    public static let tccInspect = "tcc.inspect"
+    public static let tccOrphans = "tcc.orphans"
+    public static let tccReset = "tcc.reset"
+    public static let elevationGrant = "elevation.grant"
+    public static let elevationStatus = "elevation.status"
+    public static let elevationRevoke = "elevation.revoke"
 
     public static let allKnown: Set<String> = [
         health,
@@ -28,6 +34,12 @@ public enum JanusOperation {
         windowsList,
         workspaceList,
         workspaceStat,
+        tccInspect,
+        tccOrphans,
+        tccReset,
+        elevationGrant,
+        elevationStatus,
+        elevationRevoke,
     ]
 
     public static let controlOperations: Set<String> = [
@@ -40,6 +52,15 @@ public enum JanusOperation {
         workspaceWrite,
         workspaceList,
         workspaceStat,
+    ]
+
+    public static let hostScopedOperations: Set<String> = [
+        tccInspect,
+        tccOrphans,
+        tccReset,
+        elevationGrant,
+        elevationStatus,
+        elevationRevoke,
     ]
 
     public static func opKind(for operation: String) -> UInt64 {
@@ -56,7 +77,13 @@ public enum JanusOperation {
         case windowsList: return 9
         case workspaceList: return 10
         case workspaceStat: return 11
-        default: return 12
+        case tccInspect: return 12
+        case tccOrphans: return 13
+        case tccReset: return 14
+        case elevationGrant: return 15
+        case elevationStatus: return 16
+        case elevationRevoke: return 17
+        default: return 18
         }
     }
 }
@@ -219,6 +246,8 @@ public struct HealthReport: Codable, Sendable, Equatable {
     public let openBreakers: [String]
     public let readiness: ReadinessReport?
     public let targetIds: [String]
+    public let totpEnrolled: Bool
+    public let activeElevationLeases: Int
 
     public init(
         status: String,
@@ -227,7 +256,9 @@ public struct HealthReport: Codable, Sendable, Equatable {
         uptimeMs: Int64,
         openBreakers: [String],
         readiness: ReadinessReport? = nil,
-        targetIds: [String] = []
+        targetIds: [String] = [],
+        totpEnrolled: Bool = false,
+        activeElevationLeases: Int = 0
     ) {
         self.status = status
         self.hostVersion = hostVersion
@@ -236,6 +267,8 @@ public struct HealthReport: Codable, Sendable, Equatable {
         self.openBreakers = openBreakers
         self.readiness = readiness
         self.targetIds = targetIds
+        self.totpEnrolled = totpEnrolled
+        self.activeElevationLeases = activeElevationLeases
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -246,6 +279,8 @@ public struct HealthReport: Codable, Sendable, Equatable {
         case openBreakers
         case readiness
         case targetIds
+        case totpEnrolled
+        case activeElevationLeases
     }
 
     public init(from decoder: Decoder) throws {
@@ -257,6 +292,8 @@ public struct HealthReport: Codable, Sendable, Equatable {
         self.openBreakers = try container.decode([String].self, forKey: .openBreakers)
         self.readiness = try container.decodeIfPresent(ReadinessReport.self, forKey: .readiness)
         self.targetIds = try container.decodeIfPresent([String].self, forKey: .targetIds) ?? []
+        self.totpEnrolled = try container.decodeIfPresent(Bool.self, forKey: .totpEnrolled) ?? false
+        self.activeElevationLeases = try container.decodeIfPresent(Int.self, forKey: .activeElevationLeases) ?? 0
     }
 }
 
@@ -541,6 +578,176 @@ public struct WorkspaceStatResult: Codable, Sendable, Equatable {
     }
 }
 
+public struct TCCEntry: Codable, Sendable, Equatable {
+    public let scope: String // "user" | "system"
+    public let service: String
+    public let client: String
+    public let clientType: Int // 0 = bundle ID, 1 = absolute path
+    public let authValue: Int
+    public let authReason: Int?
+    public let lastModified: Int64?
+    public let classification: String // "active" | "orphan" | "signature_drift" | "adhoc_ephemeral"
+    public let reason: String
+    public let resolvedPath: String?
+    public let requirement: String?
+    public let resetSupported: Bool
+    public let settingsPaneURL: String?
+
+    public init(
+        scope: String,
+        service: String,
+        client: String,
+        clientType: Int,
+        authValue: Int,
+        authReason: Int? = nil,
+        lastModified: Int64? = nil,
+        classification: String,
+        reason: String,
+        resolvedPath: String? = nil,
+        requirement: String? = nil,
+        resetSupported: Bool,
+        settingsPaneURL: String? = nil
+    ) {
+        self.scope = scope
+        self.service = service
+        self.client = client
+        self.clientType = clientType
+        self.authValue = authValue
+        self.authReason = authReason
+        self.lastModified = lastModified
+        self.classification = classification
+        self.reason = reason
+        self.resolvedPath = resolvedPath
+        self.requirement = requirement
+        self.resetSupported = resetSupported
+        self.settingsPaneURL = settingsPaneURL
+    }
+}
+
+public struct TCCInspectResult: Codable, Sendable, Equatable {
+    public let fdaGranted: Bool
+    public let databasesRead: [String]
+    public let skippedDatabases: [String]
+    public let totalEntries: Int
+    public let entries: [TCCEntry]
+    public let counts: [String: Int]
+    public let readOnly: Bool
+
+    public init(
+        fdaGranted: Bool,
+        databasesRead: [String],
+        skippedDatabases: [String] = [],
+        totalEntries: Int,
+        entries: [TCCEntry],
+        counts: [String: Int],
+        readOnly: Bool = true
+    ) {
+        self.fdaGranted = fdaGranted
+        self.databasesRead = databasesRead
+        self.skippedDatabases = skippedDatabases
+        self.totalEntries = totalEntries
+        self.entries = entries
+        self.counts = counts
+        self.readOnly = readOnly
+    }
+}
+
+public struct TCCResetResult: Codable, Sendable, Equatable {
+    public let service: String
+    public let bundleId: String
+    public let reset: Bool
+    public let method: String // "tccutil" | "manual_required"
+    public let exitCode: Int?
+    public let settingsPaneURL: String?
+    public let usedLeaseId: String?
+
+    public init(
+        service: String,
+        bundleId: String,
+        reset: Bool,
+        method: String,
+        exitCode: Int? = nil,
+        settingsPaneURL: String? = nil,
+        usedLeaseId: String? = nil
+    ) {
+        self.service = service
+        self.bundleId = bundleId
+        self.reset = reset
+        self.method = method
+        self.exitCode = exitCode
+        self.settingsPaneURL = settingsPaneURL
+        self.usedLeaseId = usedLeaseId
+    }
+}
+
+public struct ElevationLeaseSummary: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { leaseId }
+    public let leaseId: String
+    public let scope: String
+    public let issuedAt: String
+    public let expiresAt: String
+    public let remainingSeconds: Int
+
+    public init(
+        leaseId: String,
+        scope: String,
+        issuedAt: String,
+        expiresAt: String,
+        remainingSeconds: Int
+    ) {
+        self.leaseId = leaseId
+        self.scope = scope
+        self.issuedAt = issuedAt
+        self.expiresAt = expiresAt
+        self.remainingSeconds = remainingSeconds
+    }
+}
+
+public struct ElevationGrantResult: Codable, Sendable, Equatable {
+    public let granted: Bool
+    public let lease: ElevationLeaseSummary
+
+    public init(granted: Bool, lease: ElevationLeaseSummary) {
+        self.granted = granted
+        self.lease = lease
+    }
+}
+
+public struct ElevationStatusResult: Codable, Sendable, Equatable {
+    public let totpEnrolled: Bool
+    public let lockedOut: Bool
+    public let lockoutRemainingSeconds: Int
+    public let activeLeases: [ElevationLeaseSummary]
+
+    public init(
+        totpEnrolled: Bool,
+        lockedOut: Bool,
+        lockoutRemainingSeconds: Int,
+        activeLeases: [ElevationLeaseSummary]
+    ) {
+        self.totpEnrolled = totpEnrolled
+        self.lockedOut = lockedOut
+        self.lockoutRemainingSeconds = lockoutRemainingSeconds
+        self.activeLeases = activeLeases
+    }
+}
+
+public struct ElevationRevokeResult: Codable, Sendable, Equatable {
+    public let revokedCount: Int
+    public let leaseId: String?
+    public let activeLeaseCount: Int
+
+    public init(
+        revokedCount: Int,
+        leaseId: String? = nil,
+        activeLeaseCount: Int
+    ) {
+        self.revokedCount = revokedCount
+        self.leaseId = leaseId
+        self.activeLeaseCount = activeLeaseCount
+    }
+}
+
 public enum JanusPayload: Codable, Sendable, Equatable {
     case health(HealthReport)
     case capabilities([CapabilityDescriptor])
@@ -555,6 +762,11 @@ public enum JanusPayload: Codable, Sendable, Equatable {
     case windowsList(WindowsListResult)
     case workspaceList(WorkspaceListResult)
     case workspaceStat(WorkspaceStatResult)
+    case tccInspect(TCCInspectResult)
+    case tccReset(TCCResetResult)
+    case elevationGrant(ElevationGrantResult)
+    case elevationStatus(ElevationStatusResult)
+    case elevationRevoke(ElevationRevokeResult)
 
     private enum CodingKeys: String, CodingKey {
         case type
@@ -575,6 +787,11 @@ public enum JanusPayload: Codable, Sendable, Equatable {
         case windowsList = "windows_list"
         case workspaceList = "workspace_list"
         case workspaceStat = "workspace_stat"
+        case tccInspect = "tcc_inspect"
+        case tccReset = "tcc_reset"
+        case elevationGrant = "elevation_grant"
+        case elevationStatus = "elevation_status"
+        case elevationRevoke = "elevation_revoke"
     }
 
     public init(from decoder: Decoder) throws {
@@ -607,6 +824,16 @@ public enum JanusPayload: Codable, Sendable, Equatable {
             self = .workspaceList(try container.decode(WorkspaceListResult.self, forKey: .value))
         case .workspaceStat:
             self = .workspaceStat(try container.decode(WorkspaceStatResult.self, forKey: .value))
+        case .tccInspect:
+            self = .tccInspect(try container.decode(TCCInspectResult.self, forKey: .value))
+        case .tccReset:
+            self = .tccReset(try container.decode(TCCResetResult.self, forKey: .value))
+        case .elevationGrant:
+            self = .elevationGrant(try container.decode(ElevationGrantResult.self, forKey: .value))
+        case .elevationStatus:
+            self = .elevationStatus(try container.decode(ElevationStatusResult.self, forKey: .value))
+        case .elevationRevoke:
+            self = .elevationRevoke(try container.decode(ElevationRevokeResult.self, forKey: .value))
         }
     }
 
@@ -651,6 +878,21 @@ public enum JanusPayload: Codable, Sendable, Equatable {
             try container.encode(result, forKey: .value)
         case .workspaceStat(let result):
             try container.encode(Kind.workspaceStat, forKey: .type)
+            try container.encode(result, forKey: .value)
+        case .tccInspect(let result):
+            try container.encode(Kind.tccInspect, forKey: .type)
+            try container.encode(result, forKey: .value)
+        case .tccReset(let result):
+            try container.encode(Kind.tccReset, forKey: .type)
+            try container.encode(result, forKey: .value)
+        case .elevationGrant(let result):
+            try container.encode(Kind.elevationGrant, forKey: .type)
+            try container.encode(result, forKey: .value)
+        case .elevationStatus(let result):
+            try container.encode(Kind.elevationStatus, forKey: .type)
+            try container.encode(result, forKey: .value)
+        case .elevationRevoke(let result):
+            try container.encode(Kind.elevationRevoke, forKey: .type)
             try container.encode(result, forKey: .value)
         }
     }

@@ -55,7 +55,7 @@ def prove(root, out):
         src = pkg / "src/main.rt"
         original = src.read_text()
         predicates, split, _ = original.partition("#[unconfined]\nfn main()")
-        if not split or predicates.count("#[total]") != 5:
+        if not split or predicates.count("#[total]") != 6:
             raise ValueError("unexpected predicate layout")
         postconditions = len(re.findall(r"\bensures\s*\{", predicates))
         escaped = re.findall(
@@ -96,15 +96,22 @@ def prove(root, out):
                 "policy_headless_denied_gui_absent",
                 "policy_eval",
                 "op_kind ≡ 6",
-                "else if (op_kind == 6) | (op_kind == 7) | (op_kind == 10) | (op_kind == 11) {\n        PolicyEvalDecision { allowed: 1, error_code: 0, control_lane: 0 }",
-                "else if (op_kind == 6) | (op_kind == 7) | (op_kind == 10) | (op_kind == 11) {\n        PolicyEvalDecision { allowed: 0, error_code: 5, control_lane: 0 }",
+                "else if (op_kind == 6) | (op_kind == 7) | (op_kind == 10) | (op_kind == 11) | (op_kind == 14) | (op_kind == 15) | (op_kind == 16) | (op_kind == 17) {\n        PolicyEvalDecision { allowed: 1, error_code: 0, control_lane: 0 }",
+                "else if (op_kind == 6) | (op_kind == 7) | (op_kind == 10) | (op_kind == 11) | (op_kind == 14) | (op_kind == 15) | (op_kind == 16) | (op_kind == 17) {\n        PolicyEvalDecision { allowed: 0, error_code: 5, control_lane: 0 }",
             ),
             (
-                "policy_unknown_op12_allowed",
+                "policy_tcc_inspect_allowed_without_fda",
                 "policy_eval",
-                "12 ≤ op_kind",
-                "else if op_kind >= 12 {\n        PolicyEvalDecision { allowed: 0, error_code: 1, control_lane: 0 }",
-                "else if op_kind >= 12 {\n        PolicyEvalDecision { allowed: 1, error_code: 0, control_lane: 0 }",
+                "op_kind ≡ 12",
+                "else if (op_kind == 12) | (op_kind == 13) {\n        if tcc_state == 0 {\n            PolicyEvalDecision { allowed: 1, error_code: 0, control_lane: 0 }\n        } else if tcc_state == 1 {\n            PolicyEvalDecision { allowed: 0, error_code: 2, control_lane: 0 }",
+                "else if (op_kind == 12) | (op_kind == 13) {\n        if tcc_state == 0 {\n            PolicyEvalDecision { allowed: 1, error_code: 0, control_lane: 0 }\n        } else if tcc_state == 1 {\n            PolicyEvalDecision { allowed: 1, error_code: 0, control_lane: 0 }",
+            ),
+            (
+                "policy_unknown_op18_allowed",
+                "policy_eval",
+                "18 ≤ op_kind",
+                "else if op_kind >= 18 {\n        PolicyEvalDecision { allowed: 0, error_code: 1, control_lane: 0 }",
+                "else if op_kind >= 18 {\n        PolicyEvalDecision { allowed: 1, error_code: 0, control_lane: 0 }",
             ),
             (
                 "circuit_open_tick_bypass",
@@ -134,6 +141,27 @@ def prove(root, out):
                 "else if ax_trust != 0 {\n        ReadinessDecision { state: 2, ready_for_ax: 0, ready_for_capture: 0 }",
                 "else if ax_trust != 0 {\n        ReadinessDecision { state: 2, ready_for_ax: 0, ready_for_capture: 1 }",
             ),
+            (
+                "step_up_unenrolled_bypass",
+                "step_up_gate",
+                "totp_enrolled ≡ 0",
+                "else if totp_enrolled != 1 {\n        StepUpDecision { allowed: 0, error_code: 2 }",
+                "else if totp_enrolled != 1 {\n        StepUpDecision { allowed: 1, error_code: 0 }",
+            ),
+            (
+                "step_up_lockout_bypass",
+                "step_up_gate",
+                "1 ≤ locked_out",
+                "else if locked_out != 0 {\n        StepUpDecision { allowed: 0, error_code: 9 }",
+                "else if locked_out != 0 {\n        StepUpDecision { allowed: 1, error_code: 0 }",
+            ),
+            (
+                "step_up_missing_factor_bypass",
+                "step_up_gate",
+                "totp_valid ≡ 0",
+                "else {\n        StepUpDecision { allowed: 0, error_code: 1 }\n    }\n}\n\n#[unconfined]",
+                "else {\n        StepUpDecision { allowed: 1, error_code: 0 }\n    }\n}\n\n#[unconfined]",
+            ),
         ]
         control_results = []
         for name, fn, expected_clause, old, new in controls:
@@ -158,7 +186,7 @@ def prove(root, out):
         "rattle_sha": PIN,
         "inputs": hashes,
         "proof_escapes": 0,
-        "total_functions": 5,
+        "total_functions": 6,
         "postconditions": postconditions,
         "oracle_passed": True,
         "prover_available": True,

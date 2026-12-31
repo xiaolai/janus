@@ -19,6 +19,37 @@ public final class JanusHostRuntime: @unchecked Sendable {
     public let circuitBreakers: CircuitBreakerRegistry
     public let workerPool: PerPIDWorkerPool
     public let sessionProvider: any SessionStateProviding
+    public let totpStore: (any TOTPSeedStoring)?
+    public let totpVerifier: TOTPVerifier
+    public let leaseStore: ElevationLeaseStore
+
+    public static let syntheticHostTargetID = "__host__"
+    public static let syntheticHostTarget = AllowlistTarget(
+        id: syntheticHostTargetID,
+        bundleIdentifier: "com.lixiaolai.janus.host",
+        allowedOperations: []
+    )
+
+    public static let elevationDescriptors: [CapabilityDescriptor] = [
+        CapabilityDescriptor(
+            name: JanusOperation.elevationGrant,
+            requiredService: nil,
+            readOnly: false,
+            maxDeadlineMs: JanusProtocolConstants.maxDeadlineMs
+        ),
+        CapabilityDescriptor(
+            name: JanusOperation.elevationStatus,
+            requiredService: nil,
+            readOnly: true,
+            maxDeadlineMs: JanusProtocolConstants.maxDeadlineMs
+        ),
+        CapabilityDescriptor(
+            name: JanusOperation.elevationRevoke,
+            requiredService: nil,
+            readOnly: false,
+            maxDeadlineMs: JanusProtocolConstants.maxDeadlineMs
+        ),
+    ]
 
     private let server: UnixSocketServer
     private let startUptimeMs: Int64
@@ -32,7 +63,10 @@ public final class JanusHostRuntime: @unchecked Sendable {
         registry: CapabilityRegistry,
         sessionProvider: any SessionStateProviding = StaticSessionStateProvider(.guiAbsent),
         circuitBreakers: CircuitBreakerRegistry = CircuitBreakerRegistry(),
-        workerPool: PerPIDWorkerPool = PerPIDWorkerPool()
+        workerPool: PerPIDWorkerPool = PerPIDWorkerPool(),
+        totpStore: (any TOTPSeedStoring)? = nil,
+        totpVerifier: TOTPVerifier = TOTPVerifier(),
+        leaseStore: ElevationLeaseStore = ElevationLeaseStore()
     ) {
         self.hostVersion = hostVersion
         self.socketPath = socketPath
@@ -42,6 +76,9 @@ public final class JanusHostRuntime: @unchecked Sendable {
         self.sessionProvider = sessionProvider
         self.circuitBreakers = circuitBreakers
         self.workerPool = workerPool
+        self.totpStore = totpStore
+        self.totpVerifier = totpVerifier
+        self.leaseStore = leaseStore
         self.startUptimeMs = Int64(ProcessInfo.processInfo.systemUptime * 1000.0)
 
         var capturedServer: UnixSocketServer!
@@ -81,6 +118,55 @@ public final class JanusHostRuntime: @unchecked Sendable {
         }
     }
 
+    public func isTOTPEnrolled() -> Bool {
+        totpStore?.hasSeed() ?? false
+    }
+
+    /// Generates and persists a new TOTP secret for local host enrollment UI.
+    /// Resets replay/lockout counters and revokes existing leases. Never log or send via RPC.
+    public func enrollTOTP(
+        account: String = "host",
+        issuer: String = "Janus"
+    ) throws -> (secretBase32: String, otpauthURI: String) {
+        guard let totpStore else {
+            throw JanusError(code: .internalError, detailCode: "totp_store_unavailable")
+        }
+        let secret = TOTPEngine.generateSecret()
+        try totpStore.saveSeed(secret)
+        totpVerifier.reset()
+        _ = leaseStore.revokeAll()
+        let base32 = TOTPEngine.base32Encode(secret)
+        let uri = TOTPEngine.otpauthURI(secretBase32: base32, account: account, issuer: issuer)
+        return (base32, uri)
+    }
+
+    public func unenrollTOTP() throws {
+        guard let totpStore else {
+            throw JanusError(code: .internalError, detailCode: "totp_store_unavailable")
+        }
+        try totpStore.deleteSeed()
+        totpVerifier.reset()
+        _ = leaseStore.revokeAll()
+    }
+
+    public func elevationStatusSnapshot() -> ElevationStatusResult {
+        leaseStore.statusSnapshot(
+            totpEnrolled: isTOTPEnrolled(),
+            lockedOut: totpVerifier.isLockedOut(),
+            lockoutRemainingSeconds: totpVerifier.lockoutRemainingSeconds()
+        )
+    }
+
+    @discardableResult
+    public func revokeElevationLease(id leaseId: String) -> Bool {
+        leaseStore.revoke(leaseId: leaseId)
+    }
+
+    @discardableResult
+    public func revokeAllElevationLeases() -> Int {
+        leaseStore.revokeAll()
+    }
+
     public func buildHealthReport() -> HealthReport {
         let activeAllowlist = allowlist
         let open = circuitBreakers.openBreakers()
@@ -94,7 +180,9 @@ public final class JanusHostRuntime: @unchecked Sendable {
             uptimeMs: max(0, nowMs - startUptimeMs),
             openBreakers: open,
             readiness: readiness,
-            targetIds: targetIds
+            targetIds: targetIds,
+            totpEnrolled: isTOTPEnrolled(),
+            activeElevationLeases: leaseStore.activeCount()
         )
     }
 
@@ -242,7 +330,14 @@ public final class JanusHostRuntime: @unchecked Sendable {
         case JanusOperation.health:
             payload = .health(buildHealthReport())
         case JanusOperation.capabilitiesList:
-            payload = .capabilities(registry.descriptors())
+            var byName: [String: CapabilityDescriptor] = [:]
+            for desc in registry.descriptors() {
+                byName[desc.name] = desc
+            }
+            for desc in Self.elevationDescriptors where byName[desc.name] == nil {
+                byName[desc.name] = desc
+            }
+            payload = .capabilities(byName.values.sorted { $0.name < $1.name })
         default:
             let err = JanusError(code: .policyDenied, detailCode: "unknown_control_op")
             finish(request: request, peer: peer, policyVersion: activeAllowlist.policyVersion, startNs: startNs, response: .failure(
@@ -311,7 +406,27 @@ public final class JanusHostRuntime: @unchecked Sendable {
             return
         }
 
-        // Step 2: Resolve capability provider & allowlisted target
+        // Step 2: Handle host-scoped operations (opKind 12..17) with targetAllowed = 1
+        // while keeping explicit allowlist target mandatory for target-scoped ops (2..11).
+        let isHostScoped = JanusOperation.hostScopedOperations.contains(request.operation)
+        if isHostScoped,
+           request.operation == JanusOperation.elevationGrant
+            || request.operation == JanusOperation.elevationStatus
+            || request.operation == JanusOperation.elevationRevoke {
+            handleElevationRequest(
+                request,
+                opKind: opKind,
+                reqValid: reqValid,
+                peer: peer,
+                policyVersion: activeAllowlist.policyVersion,
+                attributionId: attributionId,
+                startNs: startNs,
+                reply: reply
+            )
+            return
+        }
+
+        // Step 2b: Resolve capability provider & target (synthetic host target for 12..14; allowlist for 2..11)
         guard let provider = registry.provider(for: request.operation) else {
             let err = JanusError(code: .policyDenied, detailCode: "capability_not_registered")
             finish(request: request, peer: peer, policyVersion: activeAllowlist.policyVersion, startNs: startNs, response: .failure(
@@ -324,19 +439,25 @@ public final class JanusHostRuntime: @unchecked Sendable {
             return
         }
 
-        guard let targetID = request.params?["target"],
-              !targetID.isEmpty,
-              let target = activeAllowlist.target(id: targetID),
-              activeAllowlist.isOperationAllowed(request.operation, targetID: targetID) else {
-            let err = JanusError(code: .policyDenied, detailCode: "target_not_allowed")
-            finish(request: request, peer: peer, policyVersion: activeAllowlist.policyVersion, startNs: startNs, response: .failure(
-                requestId: request.requestId,
-                operation: request.operation,
-                policyVersion: activeAllowlist.policyVersion,
-                durationMs: elapsedMs(since: startNs),
-                error: err
-            ), attributionId: attributionId, reply: reply)
-            return
+        let target: AllowlistTarget
+        if isHostScoped {
+            target = Self.syntheticHostTarget
+        } else {
+            guard let targetID = request.params?["target"],
+                  !targetID.isEmpty,
+                  let matchedTarget = activeAllowlist.target(id: targetID),
+                  activeAllowlist.isOperationAllowed(request.operation, targetID: targetID) else {
+                let err = JanusError(code: .policyDenied, detailCode: "target_not_allowed")
+                finish(request: request, peer: peer, policyVersion: activeAllowlist.policyVersion, startNs: startNs, response: .failure(
+                    requestId: request.requestId,
+                    operation: request.operation,
+                    policyVersion: activeAllowlist.policyVersion,
+                    durationMs: elapsedMs(since: startNs),
+                    error: err
+                ), attributionId: attributionId, reply: reply)
+                return
+            }
+            target = matchedTarget
         }
 
         // Step 3: Real session & promptless TCC preflight passed straight into proved PolicyEngine (zero bypass).
@@ -366,6 +487,26 @@ public final class JanusHostRuntime: @unchecked Sendable {
             return
         }
 
+        // Step 3b: Enforce formally proved step_up_gate for tcc.reset (opKind 14).
+        var usedLeaseId: String?
+        var forwardedRequest = request
+        if request.operation == JanusOperation.tccReset {
+            switch evaluateStepUpForRequest(request, scope: JanusOperation.tccReset) {
+            case .success(let leaseId):
+                usedLeaseId = leaseId
+                forwardedRequest = stripSensitiveAuthParams(from: request)
+            case .failure(let stepUpErr):
+                finish(request: request, peer: peer, policyVersion: activeAllowlist.policyVersion, startNs: startNs, response: .failure(
+                    requestId: request.requestId,
+                    operation: request.operation,
+                    policyVersion: activeAllowlist.policyVersion,
+                    durationMs: elapsedMs(since: startNs),
+                    error: stepUpErr
+                ), attributionId: attributionId, reply: reply)
+                return
+            }
+        }
+
         // Step 4: Per-(targetID, op) Admission & CircuitBreaker check
         let breaker = circuitBreakers.breaker(for: target.id, operation: request.operation)
         let inFlight: UInt64 = workerPool.isInFlight(targetID: target.id, operation: request.operation) ? 1 : 0
@@ -388,12 +529,14 @@ public final class JanusHostRuntime: @unchecked Sendable {
 
         // Step 5: Submit onto (targetID, op)'s dedicated non-cooperative serial DispatchQueue
         let deadlineMs = min(request.deadlineMs, provider.descriptor.maxDeadlineMs)
+        let capturedUsedLeaseId = usedLeaseId
+        let capturedForwardedRequest = forwardedRequest
         let submitted = workerPool.submit(
             targetID: target.id,
             operationName: request.operation,
             deadlineMs: deadlineMs,
             operation: { deadline in
-                try provider.execute(request: request, target: target, deadline: deadline)
+                try provider.execute(request: capturedForwardedRequest, target: target, deadline: deadline)
             },
             completion: { [weak self] outcome in
                 guard let self else {
@@ -405,6 +548,20 @@ public final class JanusHostRuntime: @unchecked Sendable {
                 switch outcome {
                 case .success(let result):
                     breaker.recordSuccess()
+                    let finalPayload: JanusPayload
+                    if case .tccReset(let resetRes) = result.payload, let leaseId = capturedUsedLeaseId {
+                        finalPayload = .tccReset(TCCResetResult(
+                            service: resetRes.service,
+                            bundleId: resetRes.bundleId,
+                            reset: resetRes.reset,
+                            method: resetRes.method,
+                            exitCode: resetRes.exitCode,
+                            settingsPaneURL: resetRes.settingsPaneURL,
+                            usedLeaseId: leaseId
+                        ))
+                    } else {
+                        finalPayload = result.payload
+                    }
                     self.finish(
                         request: request,
                         peer: peer,
@@ -415,7 +572,7 @@ public final class JanusHostRuntime: @unchecked Sendable {
                             operation: request.operation,
                             policyVersion: activeAllowlist.policyVersion,
                             durationMs: self.elapsedMs(since: startNs),
-                            payload: result.payload
+                            payload: finalPayload
                         ),
                         attachFD: result.attachedFD,
                         attributionId: attributionId,
@@ -475,6 +632,306 @@ public final class JanusHostRuntime: @unchecked Sendable {
                 error: err
             ), attributionId: attributionId, reply: reply)
         }
+    }
+
+    private func handleElevationRequest(
+        _ request: JanusRequest,
+        opKind: UInt64,
+        reqValid: UInt64,
+        peer: PeerIdentity,
+        policyVersion: String,
+        attributionId: String?,
+        startNs: UInt64,
+        reply: @escaping @Sendable (ServerReply) -> Void
+    ) {
+        let session = sessionProvider.currentSessionState()
+        let fullPolicy = PolicyEngine.evaluate(
+            peerOK: peer.requirementMatched ? 1 : 0,
+            reqValid: reqValid,
+            opKind: opKind,
+            targetAllowed: 1,
+            sessionState: session.rawValue,
+            tccState: TCCState.granted.rawValue
+        )
+        guard fullPolicy.allowed else {
+            let err = JanusError(code: fullPolicy.janusErrorCode ?? .policyDenied, detailCode: "elevation_policy_denied")
+            finish(request: request, peer: peer, policyVersion: policyVersion, startNs: startNs, response: .failure(
+                requestId: request.requestId,
+                operation: request.operation,
+                policyVersion: policyVersion,
+                durationMs: elapsedMs(since: startNs),
+                error: err
+            ), attributionId: attributionId, reply: reply)
+            return
+        }
+
+        switch request.operation {
+        case JanusOperation.elevationStatus:
+            finish(request: request, peer: peer, policyVersion: policyVersion, startNs: startNs, response: .success(
+                requestId: request.requestId,
+                operation: request.operation,
+                policyVersion: policyVersion,
+                durationMs: elapsedMs(since: startNs),
+                payload: .elevationStatus(elevationStatusSnapshot())
+            ), attributionId: attributionId, reply: reply)
+
+        case JanusOperation.elevationRevoke:
+            let requestedID = request.params?["leaseId"] ?? request.params?["lease"]
+            if let requestedID, !requestedID.isEmpty {
+                guard AllowlistLoader.isSafeToken(requestedID, maxLength: 64) else {
+                    finish(request: request, peer: peer, policyVersion: policyVersion, startNs: startNs, response: .failure(
+                        requestId: request.requestId,
+                        operation: request.operation,
+                        policyVersion: policyVersion,
+                        durationMs: elapsedMs(since: startNs),
+                        error: JanusError(code: .invalidRequest, detailCode: "invalid_lease_id")
+                    ), attributionId: attributionId, reply: reply)
+                    return
+                }
+                let removed = leaseStore.revoke(leaseId: requestedID)
+                finish(request: request, peer: peer, policyVersion: policyVersion, startNs: startNs, response: .success(
+                    requestId: request.requestId,
+                    operation: request.operation,
+                    policyVersion: policyVersion,
+                    durationMs: elapsedMs(since: startNs),
+                    payload: .elevationRevoke(ElevationRevokeResult(
+                        revokedCount: removed ? 1 : 0,
+                        leaseId: requestedID,
+                        activeLeaseCount: leaseStore.activeCount()
+                    ))
+                ), attributionId: attributionId, reply: reply)
+            } else {
+                let count = leaseStore.revokeAll()
+                finish(request: request, peer: peer, policyVersion: policyVersion, startNs: startNs, response: .success(
+                    requestId: request.requestId,
+                    operation: request.operation,
+                    policyVersion: policyVersion,
+                    durationMs: elapsedMs(since: startNs),
+                    payload: .elevationRevoke(ElevationRevokeResult(
+                        revokedCount: count,
+                        leaseId: nil,
+                        activeLeaseCount: leaseStore.activeCount()
+                    ))
+                ), attributionId: attributionId, reply: reply)
+            }
+
+        case JanusOperation.elevationGrant:
+            let scope = request.params?["scope"] ?? JanusOperation.tccReset
+            guard ElevationLeaseStore.allowedScopes.contains(scope) else {
+                finish(request: request, peer: peer, policyVersion: policyVersion, startNs: startNs, response: .failure(
+                    requestId: request.requestId,
+                    operation: request.operation,
+                    policyVersion: policyVersion,
+                    durationMs: elapsedMs(since: startNs),
+                    error: JanusError(code: .invalidRequest, detailCode: "invalid_elevation_scope")
+                ), attributionId: attributionId, reply: reply)
+                return
+            }
+
+            let durationSeconds: Int
+            if let rawDuration = request.params?["durationSeconds"], !rawDuration.isEmpty {
+                guard let parsed = Int(rawDuration),
+                      parsed >= ElevationLeaseStore.minDurationSeconds,
+                      parsed <= ElevationLeaseStore.maxDurationSeconds else {
+                    finish(request: request, peer: peer, policyVersion: policyVersion, startNs: startNs, response: .failure(
+                        requestId: request.requestId,
+                        operation: request.operation,
+                        policyVersion: policyVersion,
+                        durationMs: elapsedMs(since: startNs),
+                        error: JanusError(code: .invalidRequest, detailCode: "invalid_elevation_duration")
+                    ), attributionId: attributionId, reply: reply)
+                    return
+                }
+                durationSeconds = parsed
+            } else {
+                durationSeconds = ElevationLeaseStore.defaultDurationSeconds
+            }
+
+            switch evaluateTOTPOnly(for: request) {
+            case .success:
+                do {
+                    let lease = try leaseStore.grant(scope: scope, durationSeconds: durationSeconds)
+                    finish(request: request, peer: peer, policyVersion: policyVersion, startNs: startNs, response: .success(
+                        requestId: request.requestId,
+                        operation: request.operation,
+                        policyVersion: policyVersion,
+                        durationMs: elapsedMs(since: startNs),
+                        payload: .elevationGrant(ElevationGrantResult(granted: true, lease: lease))
+                    ), attributionId: attributionId, reply: reply)
+                } catch {
+                    finish(request: request, peer: peer, policyVersion: policyVersion, startNs: startNs, response: .failure(
+                        requestId: request.requestId,
+                        operation: request.operation,
+                        policyVersion: policyVersion,
+                        durationMs: elapsedMs(since: startNs),
+                        error: JanusError(code: .invalidRequest, detailCode: "elevation_grant_failed")
+                    ), attributionId: attributionId, reply: reply)
+                }
+            case .failure(let err):
+                finish(request: request, peer: peer, policyVersion: policyVersion, startNs: startNs, response: .failure(
+                    requestId: request.requestId,
+                    operation: request.operation,
+                    policyVersion: policyVersion,
+                    durationMs: elapsedMs(since: startNs),
+                    error: err
+                ), attributionId: attributionId, reply: reply)
+            }
+
+        default:
+            finish(request: request, peer: peer, policyVersion: policyVersion, startNs: startNs, response: .failure(
+                requestId: request.requestId,
+                operation: request.operation,
+                policyVersion: policyVersion,
+                durationMs: elapsedMs(since: startNs),
+                error: JanusError(code: .policyDenied, detailCode: "unknown_elevation_op")
+            ), attributionId: attributionId, reply: reply)
+        }
+    }
+
+    private func evaluateTOTPOnly(for request: JanusRequest) -> Result<Void, JanusError> {
+        let enrolled = isTOTPEnrolled()
+        var lockedOut = totpVerifier.isLockedOut()
+        var totpValid = false
+        var detailCode = "totp_code_required"
+
+        if !enrolled {
+            let decision = StepUpGate.evaluate(
+                requiresStepUp: 1,
+                totpEnrolled: 0,
+                lockedOut: 0,
+                leaseValid: 0,
+                totpValid: 0
+            )
+            return .failure(JanusError(code: decision.janusErrorCode ?? .permissionRequired, detailCode: "totp_not_enrolled"))
+        }
+        if lockedOut {
+            let decision = StepUpGate.evaluate(
+                requiresStepUp: 1,
+                totpEnrolled: 1,
+                lockedOut: 1,
+                leaseValid: 0,
+                totpValid: 0
+            )
+            return .failure(JanusError(code: decision.janusErrorCode ?? .targetDegraded, detailCode: "totp_locked_out"))
+        }
+
+        guard let rawCode = request.params?["totp"] ?? request.params?["code"], !rawCode.isEmpty else {
+            let decision = StepUpGate.evaluate(
+                requiresStepUp: 1,
+                totpEnrolled: 1,
+                lockedOut: 0,
+                leaseValid: 0,
+                totpValid: 0
+            )
+            return .failure(JanusError(code: decision.janusErrorCode ?? .policyDenied, detailCode: "totp_code_required"))
+        }
+
+        guard let secret = (try? totpStore?.loadSeed()) ?? nil else {
+            return .failure(JanusError(code: .permissionRequired, detailCode: "totp_seed_unavailable"))
+        }
+
+        switch totpVerifier.verify(code: rawCode, secret: secret) {
+        case .valid:
+            totpValid = true
+            detailCode = "ok"
+        case .replayed:
+            detailCode = "totp_replayed"
+        case .invalidCode:
+            detailCode = "totp_invalid"
+        case .lockedOut:
+            lockedOut = true
+            detailCode = "totp_locked_out"
+        }
+
+        let decision = StepUpGate.evaluate(
+            requiresStepUp: 1,
+            totpEnrolled: enrolled ? 1 : 0,
+            lockedOut: lockedOut ? 1 : 0,
+            leaseValid: 0,
+            totpValid: totpValid ? 1 : 0
+        )
+        guard decision.allowed else {
+            return .failure(JanusError(code: decision.janusErrorCode ?? .policyDenied, detailCode: detailCode))
+        }
+        return .success(())
+    }
+
+    private func evaluateStepUpForRequest(_ request: JanusRequest, scope: String) -> Result<String?, JanusError> {
+        let enrolled = isTOTPEnrolled()
+        var lockedOut = totpVerifier.isLockedOut()
+        var leaseValid = false
+        var usedLeaseId: String?
+        var totpValid = false
+        var detailCode = "step_up_required"
+
+        if !enrolled {
+            let decision = StepUpGate.evaluate(requiresStepUp: 1, totpEnrolled: 0, lockedOut: 0, leaseValid: 0, totpValid: 0)
+            return .failure(JanusError(code: decision.janusErrorCode ?? .permissionRequired, detailCode: "totp_not_enrolled"))
+        }
+        if lockedOut {
+            let decision = StepUpGate.evaluate(requiresStepUp: 1, totpEnrolled: 1, lockedOut: 1, leaseValid: 0, totpValid: 0)
+            return .failure(JanusError(code: decision.janusErrorCode ?? .targetDegraded, detailCode: "totp_locked_out"))
+        }
+
+        let requestedLeaseID = request.params?["leaseId"] ?? request.params?["lease"]
+        if let requestedLeaseID, !requestedLeaseID.isEmpty {
+            if AllowlistLoader.isSafeToken(requestedLeaseID, maxLength: 64),
+               let matched = leaseStore.activeLease(id: requestedLeaseID, for: scope) {
+                leaseValid = true
+                usedLeaseId = matched.leaseId
+            } else {
+                detailCode = "lease_invalid_or_expired"
+            }
+        } else if let matched = leaseStore.activeLease(id: nil, for: scope) {
+            leaseValid = true
+            usedLeaseId = matched.leaseId
+        }
+
+        if !leaseValid, let rawCode = request.params?["totp"] ?? request.params?["code"], !rawCode.isEmpty {
+            guard let secret = (try? totpStore?.loadSeed()) ?? nil else {
+                return .failure(JanusError(code: .permissionRequired, detailCode: "totp_seed_unavailable"))
+            }
+            switch totpVerifier.verify(code: rawCode, secret: secret) {
+            case .valid:
+                totpValid = true
+                detailCode = "ok"
+            case .replayed:
+                detailCode = "totp_replayed"
+            case .invalidCode:
+                detailCode = "totp_invalid"
+            case .lockedOut:
+                lockedOut = true
+                detailCode = "totp_locked_out"
+            }
+        }
+
+        let decision = StepUpGate.evaluate(
+            requiresStepUp: 1,
+            totpEnrolled: enrolled ? 1 : 0,
+            lockedOut: lockedOut ? 1 : 0,
+            leaseValid: leaseValid ? 1 : 0,
+            totpValid: totpValid ? 1 : 0
+        )
+        guard decision.allowed else {
+            return .failure(JanusError(code: decision.janusErrorCode ?? .policyDenied, detailCode: detailCode))
+        }
+        return .success(usedLeaseId)
+    }
+
+    private func stripSensitiveAuthParams(from request: JanusRequest) -> JanusRequest {
+        guard var params = request.params else { return request }
+        params.removeValue(forKey: "totp")
+        params.removeValue(forKey: "code")
+        params.removeValue(forKey: "leaseId")
+        params.removeValue(forKey: "lease")
+        return JanusRequest(
+            version: request.version,
+            requestId: request.requestId,
+            operation: request.operation,
+            deadlineMs: request.deadlineMs,
+            params: params.isEmpty ? nil : params,
+            attributionToken: request.attributionToken
+        )
     }
 
     private func isRequestSchemaValid(_ request: JanusRequest) -> Bool {

@@ -12,10 +12,15 @@
 //     3 = ax.tree, 4 = capture, 5 = apple_events.query,
 //     6 = workspace.read, 7 = workspace.write, 8 = input.send,
 //     9 = windows.list, 10 = workspace.list, 11 = workspace.stat,
-//     12+ = unknown
+//     12 = tcc.inspect, 13 = tcc.orphans, 14 = tcc.reset,
+//     15 = elevation.grant, 16 = elevation.status, 17 = elevation.revoke,
+//     18+ = unknown
 //     control lane: 0, 1
-//     headless (no Aqua/TCC required): 6, 7, 10, 11
+//     headless no-TCC (no Aqua/TCC required): 6, 7, 10, 11, 14, 15, 16, 17
+//     headless FDA (works when gui_absent; requires tcc_state == 0): 12, 13
 //     GUI/TCC (requires unlocked_aqua + service TCC): 2, 3, 4, 5, 8, 9
+//   step_up_gate inputs (booleans: 0 = false, 1 = true, 2+ = invalid):
+//     requires_step_up, totp_enrolled, locked_out, lease_valid, totp_valid
 //   session_state:
 //     0 = unlocked_aqua, 1 = locked_aqua, 2 = gui_absent
 //   tcc_state / sck_state:
@@ -62,6 +67,12 @@ pub struct ReadinessDecision {
     pub ready_for_capture: u64,
 }
 
+#[derive(Copy, Clone)]
+pub struct StepUpDecision {
+    pub allowed: u64,
+    pub error_code: u64,
+}
+
 #[total]
 pub fn policy_eval(
     peer_ok: u64,
@@ -80,12 +91,15 @@ pub fn policy_eval(
     ensures { 2 ≤ peer_ok → (result.allowed ≡ 0) × (result.error_code ≡ 14) × (result.control_lane ≡ 0) }
     ensures { (peer_ok ≡ 1) × (req_valid ≡ 0) → (result.allowed ≡ 0) × (result.error_code ≡ 13) × (result.control_lane ≡ 0) }
     ensures { (peer_ok ≡ 1) × (2 ≤ req_valid) → (result.allowed ≡ 0) × (result.error_code ≡ 13) × (result.control_lane ≡ 0) }
-    ensures { (peer_ok ≡ 1) × (req_valid ≡ 1) × (12 ≤ op_kind) → (result.allowed ≡ 0) × (result.error_code ≡ 1) × (result.control_lane ≡ 0) }
+    ensures { (peer_ok ≡ 1) × (req_valid ≡ 1) × (18 ≤ op_kind) → (result.allowed ≡ 0) × (result.error_code ≡ 1) × (result.control_lane ≡ 0) }
     ensures { (peer_ok ≡ 1) × (req_valid ≡ 1) × (op_kind ≤ 1) → (result.allowed ≡ 1) × (result.error_code ≡ 0) × (result.control_lane ≡ 1) }
-    ensures { (peer_ok ≡ 1) × (req_valid ≡ 1) × (2 ≤ op_kind) × (op_kind ≤ 11) × (target_allowed ≡ 0) → (result.allowed ≡ 0) × (result.error_code ≡ 1) × (result.control_lane ≡ 0) }
-    ensures { (peer_ok ≡ 1) × (req_valid ≡ 1) × (2 ≤ op_kind) × (op_kind ≤ 11) × (2 ≤ target_allowed) → (result.allowed ≡ 0) × (result.error_code ≡ 1) × (result.control_lane ≡ 0) }
-    ensures { (peer_ok ≡ 1) × (req_valid ≡ 1) × (2 ≤ op_kind) × (op_kind ≤ 11) × (target_allowed ≡ 1) × (3 ≤ session_state) → (result.allowed ≡ 0) × (result.error_code ≡ 13) × (result.control_lane ≡ 0) }
-    ensures { (peer_ok ≡ 1) × (req_valid ≡ 1) × ((op_kind ≡ 6) ⊎ (op_kind ≡ 7) ⊎ (op_kind ≡ 10) ⊎ (op_kind ≡ 11)) × (target_allowed ≡ 1) × (session_state ≤ 2) → (result.allowed ≡ 1) × (result.error_code ≡ 0) × (result.control_lane ≡ 0) }
+    ensures { (peer_ok ≡ 1) × (req_valid ≡ 1) × (2 ≤ op_kind) × (op_kind ≤ 17) × (target_allowed ≡ 0) → (result.allowed ≡ 0) × (result.error_code ≡ 1) × (result.control_lane ≡ 0) }
+    ensures { (peer_ok ≡ 1) × (req_valid ≡ 1) × (2 ≤ op_kind) × (op_kind ≤ 17) × (2 ≤ target_allowed) → (result.allowed ≡ 0) × (result.error_code ≡ 1) × (result.control_lane ≡ 0) }
+    ensures { (peer_ok ≡ 1) × (req_valid ≡ 1) × (2 ≤ op_kind) × (op_kind ≤ 17) × (target_allowed ≡ 1) × (3 ≤ session_state) → (result.allowed ≡ 0) × (result.error_code ≡ 13) × (result.control_lane ≡ 0) }
+    ensures { (peer_ok ≡ 1) × (req_valid ≡ 1) × ((op_kind ≡ 6) ⊎ (op_kind ≡ 7) ⊎ (op_kind ≡ 10) ⊎ (op_kind ≡ 11) ⊎ (op_kind ≡ 14) ⊎ (op_kind ≡ 15) ⊎ (op_kind ≡ 16) ⊎ (op_kind ≡ 17)) × (target_allowed ≡ 1) × (session_state ≤ 2) → (result.allowed ≡ 1) × (result.error_code ≡ 0) × (result.control_lane ≡ 0) }
+    ensures { (peer_ok ≡ 1) × (req_valid ≡ 1) × ((op_kind ≡ 12) ⊎ (op_kind ≡ 13)) × (target_allowed ≡ 1) × (session_state ≤ 2) × (tcc_state ≡ 0) → (result.allowed ≡ 1) × (result.error_code ≡ 0) × (result.control_lane ≡ 0) }
+    ensures { (peer_ok ≡ 1) × (req_valid ≡ 1) × ((op_kind ≡ 12) ⊎ (op_kind ≡ 13)) × (target_allowed ≡ 1) × (session_state ≤ 2) × (tcc_state ≡ 1) → (result.allowed ≡ 0) × (result.error_code ≡ 2) × (result.control_lane ≡ 0) }
+    ensures { (peer_ok ≡ 1) × (req_valid ≡ 1) × ((op_kind ≡ 12) ⊎ (op_kind ≡ 13)) × (target_allowed ≡ 1) × (session_state ≤ 2) × (2 ≤ tcc_state) → (result.allowed ≡ 0) × (result.error_code ≡ 3) × (result.control_lane ≡ 0) }
     ensures { (peer_ok ≡ 1) × (req_valid ≡ 1) × ((op_kind ≡ 2) ⊎ (op_kind ≡ 3) ⊎ (op_kind ≡ 4) ⊎ (op_kind ≡ 5) ⊎ (op_kind ≡ 8) ⊎ (op_kind ≡ 9)) × (target_allowed ≡ 1) × (session_state ≡ 2) → (result.allowed ≡ 0) × (result.error_code ≡ 5) × (result.control_lane ≡ 0) }
     ensures { (peer_ok ≡ 1) × (req_valid ≡ 1) × ((op_kind ≡ 2) ⊎ (op_kind ≡ 3) ⊎ (op_kind ≡ 4) ⊎ (op_kind ≡ 5) ⊎ (op_kind ≡ 8) ⊎ (op_kind ≡ 9)) × (target_allowed ≡ 1) × (session_state ≡ 1) → (result.allowed ≡ 0) × (result.error_code ≡ 4) × (result.control_lane ≡ 0) }
     ensures { (peer_ok ≡ 1) × (req_valid ≡ 1) × ((op_kind ≡ 2) ⊎ (op_kind ≡ 3) ⊎ (op_kind ≡ 4) ⊎ (op_kind ≡ 5) ⊎ (op_kind ≡ 8) ⊎ (op_kind ≡ 9)) × (target_allowed ≡ 1) × (session_state ≡ 0) × (tcc_state ≡ 1) → (result.allowed ≡ 0) × (result.error_code ≡ 2) × (result.control_lane ≡ 0) }
@@ -99,7 +113,7 @@ pub fn policy_eval(
         PolicyEvalDecision { allowed: 0, error_code: 14, control_lane: 0 }
     } else if req_valid != 1 {
         PolicyEvalDecision { allowed: 0, error_code: 13, control_lane: 0 }
-    } else if op_kind >= 12 {
+    } else if op_kind >= 18 {
         PolicyEvalDecision { allowed: 0, error_code: 1, control_lane: 0 }
     } else if op_kind <= 1 {
         PolicyEvalDecision { allowed: 1, error_code: 0, control_lane: 1 }
@@ -107,8 +121,16 @@ pub fn policy_eval(
         PolicyEvalDecision { allowed: 0, error_code: 1, control_lane: 0 }
     } else if session_state > 2 {
         PolicyEvalDecision { allowed: 0, error_code: 13, control_lane: 0 }
-    } else if (op_kind == 6) | (op_kind == 7) | (op_kind == 10) | (op_kind == 11) {
+    } else if (op_kind == 6) | (op_kind == 7) | (op_kind == 10) | (op_kind == 11) | (op_kind == 14) | (op_kind == 15) | (op_kind == 16) | (op_kind == 17) {
         PolicyEvalDecision { allowed: 1, error_code: 0, control_lane: 0 }
+    } else if (op_kind == 12) | (op_kind == 13) {
+        if tcc_state == 0 {
+            PolicyEvalDecision { allowed: 1, error_code: 0, control_lane: 0 }
+        } else if tcc_state == 1 {
+            PolicyEvalDecision { allowed: 0, error_code: 2, control_lane: 0 }
+        } else {
+            PolicyEvalDecision { allowed: 0, error_code: 3, control_lane: 0 }
+        }
     } else if session_state == 2 {
         PolicyEvalDecision { allowed: 0, error_code: 5, control_lane: 0 }
     } else if session_state == 1 {
@@ -207,15 +229,15 @@ pub fn admission_gate(
     ensures { result.allowed ≡ 1 → result.error_code ≡ 0 }
     ensures { result.allowed ≡ 0 → 1 ≤ result.error_code }
     ensures { op_kind ≤ 1 → (result.allowed ≡ 1) × (result.error_code ≡ 0) }
-    ensures { 12 ≤ op_kind → (result.allowed ≡ 0) × (result.error_code ≡ 1) }
-    ensures { (2 ≤ op_kind) × (op_kind ≤ 11) × (cb_state ≡ 1) → (result.allowed ≡ 0) × (result.error_code ≡ 9) }
-    ensures { (2 ≤ op_kind) × (op_kind ≤ 11) × (3 ≤ cb_state) → (result.allowed ≡ 0) × (result.error_code ≡ 9) }
-    ensures { (2 ≤ op_kind) × (op_kind ≤ 11) × ((cb_state ≡ 0) ⊎ (cb_state ≡ 2)) × (1 ≤ in_flight) → (result.allowed ≡ 0) × (result.error_code ≡ 8) }
-    ensures { (2 ≤ op_kind) × (op_kind ≤ 11) × ((cb_state ≡ 0) ⊎ (cb_state ≡ 2)) × (in_flight ≡ 0) → (result.allowed ≡ 1) × (result.error_code ≡ 0) }
+    ensures { 18 ≤ op_kind → (result.allowed ≡ 0) × (result.error_code ≡ 1) }
+    ensures { (2 ≤ op_kind) × (op_kind ≤ 17) × (cb_state ≡ 1) → (result.allowed ≡ 0) × (result.error_code ≡ 9) }
+    ensures { (2 ≤ op_kind) × (op_kind ≤ 17) × (3 ≤ cb_state) → (result.allowed ≡ 0) × (result.error_code ≡ 9) }
+    ensures { (2 ≤ op_kind) × (op_kind ≤ 17) × ((cb_state ≡ 0) ⊎ (cb_state ≡ 2)) × (1 ≤ in_flight) → (result.allowed ≡ 0) × (result.error_code ≡ 8) }
+    ensures { (2 ≤ op_kind) × (op_kind ≤ 17) × ((cb_state ≡ 0) ⊎ (cb_state ≡ 2)) × (in_flight ≡ 0) → (result.allowed ≡ 1) × (result.error_code ≡ 0) }
 {
     if op_kind <= 1 {
         AdmissionDecision { allowed: 1, error_code: 0 }
-    } else if op_kind >= 12 {
+    } else if op_kind >= 18 {
         AdmissionDecision { allowed: 0, error_code: 1 }
     } else if (cb_state == 1) | (cb_state >= 3) {
         AdmissionDecision { allowed: 0, error_code: 9 }
@@ -295,6 +317,44 @@ pub fn readiness_step(
     }
 }
 
+#[total]
+pub fn step_up_gate(
+    requires_step_up: u64,
+    totp_enrolled: u64,
+    locked_out: u64,
+    lease_valid: u64,
+    totp_valid: u64,
+) -> StepUpDecision
+    ensures { result.allowed ≤ 1 }
+    ensures { result.error_code ≤ 15 }
+    ensures { result.allowed ≡ 1 → result.error_code ≡ 0 }
+    ensures { result.allowed ≡ 0 → 1 ≤ result.error_code }
+    ensures { requires_step_up ≡ 0 → (result.allowed ≡ 1) × (result.error_code ≡ 0) }
+    ensures { 2 ≤ requires_step_up → (result.allowed ≡ 0) × (result.error_code ≡ 13) }
+    ensures { (requires_step_up ≡ 1) × (totp_enrolled ≡ 0) → (result.allowed ≡ 0) × (result.error_code ≡ 2) }
+    ensures { (requires_step_up ≡ 1) × (2 ≤ totp_enrolled) → (result.allowed ≡ 0) × (result.error_code ≡ 2) }
+    ensures { (requires_step_up ≡ 1) × (totp_enrolled ≡ 1) × (1 ≤ locked_out) → (result.allowed ≡ 0) × (result.error_code ≡ 9) }
+    ensures { (requires_step_up ≡ 1) × (totp_enrolled ≡ 1) × (locked_out ≡ 0) × ((2 ≤ lease_valid) ⊎ (2 ≤ totp_valid)) → (result.allowed ≡ 0) × (result.error_code ≡ 13) }
+    ensures { (requires_step_up ≡ 1) × (totp_enrolled ≡ 1) × (locked_out ≡ 0) × (lease_valid ≤ 1) × (totp_valid ≤ 1) × ((lease_valid ≡ 1) ⊎ (totp_valid ≡ 1)) → (result.allowed ≡ 1) × (result.error_code ≡ 0) }
+    ensures { (requires_step_up ≡ 1) × (totp_enrolled ≡ 1) × (locked_out ≡ 0) × (lease_valid ≡ 0) × (totp_valid ≡ 0) → (result.allowed ≡ 0) × (result.error_code ≡ 1) }
+{
+    if requires_step_up == 0 {
+        StepUpDecision { allowed: 1, error_code: 0 }
+    } else if requires_step_up >= 2 {
+        StepUpDecision { allowed: 0, error_code: 13 }
+    } else if totp_enrolled != 1 {
+        StepUpDecision { allowed: 0, error_code: 2 }
+    } else if locked_out != 0 {
+        StepUpDecision { allowed: 0, error_code: 9 }
+    } else if (lease_valid >= 2) | (totp_valid >= 2) {
+        StepUpDecision { allowed: 0, error_code: 13 }
+    } else if (lease_valid == 1) | (totp_valid == 1) {
+        StepUpDecision { allowed: 1, error_code: 0 }
+    } else {
+        StepUpDecision { allowed: 0, error_code: 1 }
+    }
+}
+
 #[unconfined]
 fn main() {
     loop {
@@ -342,6 +402,14 @@ fn main() {
             let open_breakers: u64 = fields.next().unwrap().parse().unwrap();
             let d = readiness_step(session_state, ax_trust, sck_state, open_breakers);
             println!("readiness {} {} {}", d.state, d.ready_for_ax, d.ready_for_capture);
+        } else if tag == "step_up" {
+            let requires_step_up: u64 = fields.next().unwrap().parse().unwrap();
+            let totp_enrolled: u64 = fields.next().unwrap().parse().unwrap();
+            let locked_out: u64 = fields.next().unwrap().parse().unwrap();
+            let lease_valid: u64 = fields.next().unwrap().parse().unwrap();
+            let totp_valid: u64 = fields.next().unwrap().parse().unwrap();
+            let d = step_up_gate(requires_step_up, totp_enrolled, locked_out, lease_valid, totp_valid);
+            println!("step_up {} {}", d.allowed, d.error_code);
         } else {
             println!("err");
         }

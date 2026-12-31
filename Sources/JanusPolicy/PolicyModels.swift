@@ -80,7 +80,7 @@ public enum PolicyDecision: Sendable, Equatable {
     case deny(code: JanusErrorCode, detailCode: String)
 }
 
-// MARK: - 5 Proved Total Model Functions (0-divergence parity with `verification/policy/vectors.json`)
+// MARK: - 6 Proved Total Model Functions (0-divergence parity with `verification/policy/vectors.json`)
 
 public struct PolicyEvalResult: Sendable, Equatable {
     public let allowed: Bool
@@ -113,7 +113,7 @@ public enum PolicyEngine {
         if reqValid != 1 {
             return PolicyEvalResult(allowed: false, errorCode: JanusErrorCode.invalidRequest.numericCode, controlLane: false)
         }
-        if opKind >= 12 {
+        if opKind >= 18 {
             return PolicyEvalResult(allowed: false, errorCode: JanusErrorCode.policyDenied.numericCode, controlLane: false)
         }
         if opKind <= 1 {
@@ -125,8 +125,18 @@ public enum PolicyEngine {
         if sessionState > SessionState.guiAbsent.rawValue {
             return PolicyEvalResult(allowed: false, errorCode: JanusErrorCode.invalidRequest.numericCode, controlLane: false)
         }
-        if opKind == 6 || opKind == 7 || opKind == 10 || opKind == 11 {
+        if opKind == 6 || opKind == 7 || opKind == 10 || opKind == 11
+            || opKind == 14 || opKind == 15 || opKind == 16 || opKind == 17 {
             return PolicyEvalResult(allowed: true, errorCode: JanusErrorCode.okCode, controlLane: false)
+        }
+        if opKind == 12 || opKind == 13 {
+            if tccState == TCCState.granted.rawValue {
+                return PolicyEvalResult(allowed: true, errorCode: JanusErrorCode.okCode, controlLane: false)
+            }
+            if tccState == TCCState.required.rawValue {
+                return PolicyEvalResult(allowed: false, errorCode: JanusErrorCode.permissionRequired.numericCode, controlLane: false)
+            }
+            return PolicyEvalResult(allowed: false, errorCode: JanusErrorCode.permissionUnknown.numericCode, controlLane: false)
         }
         if sessionState == SessionState.guiAbsent.rawValue {
             return PolicyEvalResult(allowed: false, errorCode: JanusErrorCode.guiAbsent.numericCode, controlLane: false)
@@ -241,7 +251,7 @@ public enum AdmissionGate {
         if opKind <= 1 {
             return AdmissionResult(allowed: true, errorCode: JanusErrorCode.okCode)
         }
-        if opKind >= 12 {
+        if opKind >= 18 {
             return AdmissionResult(allowed: false, errorCode: JanusErrorCode.policyDenied.numericCode)
         }
         if cbState == CircuitState.open.rawValue || cbState >= 3 {
@@ -329,5 +339,49 @@ public enum ReadinessEvaluator {
             return ReadinessEvalResult(state: ReadinessState.ready.rawValue, readyForAX: true, readyForCapture: true)
         }
         return ReadinessEvalResult(state: ReadinessState.ready.rawValue, readyForAX: true, readyForCapture: false)
+    }
+}
+
+public struct StepUpResult: Sendable, Equatable {
+    public let allowed: Bool
+    public let errorCode: UInt64
+
+    public init(allowed: Bool, errorCode: UInt64) {
+        self.allowed = allowed
+        self.errorCode = errorCode
+    }
+
+    public var janusErrorCode: JanusErrorCode? {
+        JanusErrorCode(numericCode: errorCode)
+    }
+}
+
+public enum StepUpGate {
+    public static func evaluate(
+        requiresStepUp: UInt64,
+        totpEnrolled: UInt64,
+        lockedOut: UInt64,
+        leaseValid: UInt64,
+        totpValid: UInt64
+    ) -> StepUpResult {
+        if requiresStepUp == 0 {
+            return StepUpResult(allowed: true, errorCode: JanusErrorCode.okCode)
+        }
+        if requiresStepUp >= 2 {
+            return StepUpResult(allowed: false, errorCode: JanusErrorCode.invalidRequest.numericCode)
+        }
+        if totpEnrolled != 1 {
+            return StepUpResult(allowed: false, errorCode: JanusErrorCode.permissionRequired.numericCode)
+        }
+        if lockedOut != 0 {
+            return StepUpResult(allowed: false, errorCode: JanusErrorCode.targetDegraded.numericCode)
+        }
+        if leaseValid >= 2 || totpValid >= 2 {
+            return StepUpResult(allowed: false, errorCode: JanusErrorCode.invalidRequest.numericCode)
+        }
+        if leaseValid == 1 || totpValid == 1 {
+            return StepUpResult(allowed: true, errorCode: JanusErrorCode.okCode)
+        }
+        return StepUpResult(allowed: false, errorCode: JanusErrorCode.policyDenied.numericCode)
     }
 }

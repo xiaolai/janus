@@ -189,7 +189,9 @@ public enum AllowlistLoader {
                 }
             }
             for op in target.allowedOperations {
-                guard JanusOperation.allKnown.contains(op), !JanusOperation.controlOperations.contains(op) else {
+                guard JanusOperation.allKnown.contains(op),
+                      !JanusOperation.controlOperations.contains(op),
+                      !JanusOperation.hostScopedOperations.contains(op) else {
                     throw AllowlistLoadError.unknownOperation(op)
                 }
             }

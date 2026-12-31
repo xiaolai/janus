@@ -20,8 +20,8 @@ final class JanusPolicyTests: XCTestCase {
     }
 
     /// Real-Target Differential Replay: verifies SHA-256 of `vectors.json` against `vectors.json.sha256`
-    /// and replays all 2,432 frozen vectors against `JanusPolicy` with 0 divergence.
-    func testDifferentialReplayAll2432Vectors() throws {
+    /// and replays all 3,471 frozen vectors across all 6 proved functions against `JanusPolicy` with 0 divergence.
+    func testDifferentialReplayAll3471Vectors() throws {
         let testFileURL = URL(fileURLWithPath: #filePath)
         let repoRoot = testFileURL
             .deletingLastPathComponent() // JanusPolicyTests
@@ -39,7 +39,7 @@ final class JanusPolicyTests: XCTestCase {
 
         let fixture = try JSONDecoder().decode(VectorFile.self, from: vectorsData)
         XCTAssertEqual(fixture.schema_version, 1)
-        XCTAssertEqual(fixture.cases.count, 2432)
+        XCTAssertEqual(fixture.cases.count, 3471)
 
         var divergences = 0
         var counts: [String: Int] = [:]
@@ -90,6 +90,15 @@ final class JanusPolicyTests: XCTestCase {
                     openBreakers: inp[3]
                 )
                 actual = [res.state, res.readyForAX ? 1 : 0, res.readyForCapture ? 1 : 0]
+            case "step_up":
+                let res = StepUpGate.evaluate(
+                    requiresStepUp: inp[0],
+                    totpEnrolled: inp[1],
+                    lockedOut: inp[2],
+                    leaseValid: inp[3],
+                    totpValid: inp[4]
+                )
+                actual = [res.allowed ? 1 : 0, res.errorCode]
             default:
                 XCTFail("Unknown machine '\(row.machine)' at index \(idx)")
                 return
@@ -234,6 +243,19 @@ final class JanusPolicyTests: XCTestCase {
             ]
             let data = try JSONSerialization.data(withJSONObject: payload)
             XCTAssertThrowsError(try AllowlistLoader.parseAndValidate(data: data), "Should reject id '\(badID)'")
+        }
+
+        // Host-scoped operations cannot be attached to target allowlist entries.
+        for hostOp in JanusOperation.hostScopedOperations {
+            let cfgHost = AllowlistConfig(
+                policyVersion: "v1",
+                targets: [AllowlistTarget(
+                    id: "fixture-app",
+                    bundleIdentifier: "com.example.App",
+                    allowedOperations: [hostOp]
+                )]
+            )
+            XCTAssertThrowsError(try AllowlistLoader.validate(cfgHost), "Should reject host-scoped op '\(hostOp)' on target")
         }
     }
 

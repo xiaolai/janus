@@ -183,7 +183,7 @@ if ver_tuple(minos) < (26, 0) or ver_tuple(sdk) < (26, 0):
 
 print(f"JanusHostApp LC_BUILD_VERSION OK: minos={minos} sdk={sdk}")
 PY
-FORBIDDEN_FW_RE='/(Sparkle|AppKit|ApplicationServices|ScreenCaptureKit|OSAKit|CoreGraphics)\.framework/'
+FORBIDDEN_FW_RE='/(Sparkle|AppKit|ApplicationServices|ScreenCaptureKit|OSAKit|CoreGraphics)\.framework/|libsqlite3'
 for bin_name in janus janus-mcp janus-launcher; do
   bin_path="${BIN_DIR}/${bin_name}"
   if [[ ! -x "${bin_path}" ]]; then

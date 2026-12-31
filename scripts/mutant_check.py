@@ -3,8 +3,8 @@
 
 Copies the repository (excluding .build, dist, .git, .wt, .swiftpm) into an
 isolated temporary directory, runs a baseline test pass to warm an isolated
-scratch --build-path, then applies 16 explicit compile-valid semantic mutants
-covering all 5 formally proved policy functions plus Allowlist/AuditLog guards,
+scratch --build-path, then applies 20 explicit compile-valid semantic mutants
+covering all 6 formally proved policy functions plus Allowlist/AuditLog guards,
 asserting 100% kill rate (0 survived, 0 build_failed, 0 timeout).
 """
 
@@ -52,16 +52,22 @@ MUTANTS: tuple[MutantSpec, ...] = (
         "if targetAllowed != 1 {\n            return PolicyEvalResult(allowed: true, errorCode: JanusErrorCode.okCode, controlLane: false)\n        }",
     ),
     MutantSpec(
-        "policy_unknown_op12_allowed",
+        "policy_unknown_op18_allowed",
         "Sources/JanusPolicy/PolicyModels.swift",
-        "if opKind >= 12 {\n            return PolicyEvalResult(allowed: false, errorCode: JanusErrorCode.policyDenied.numericCode, controlLane: false)\n        }",
-        "if opKind >= 13 {\n            return PolicyEvalResult(allowed: false, errorCode: JanusErrorCode.policyDenied.numericCode, controlLane: false)\n        }",
+        "if opKind >= 18 {\n            return PolicyEvalResult(allowed: false, errorCode: JanusErrorCode.policyDenied.numericCode, controlLane: false)\n        }",
+        "if opKind >= 19 {\n            return PolicyEvalResult(allowed: false, errorCode: JanusErrorCode.policyDenied.numericCode, controlLane: false)\n        }",
     ),
     MutantSpec(
         "policy_headless_denied_gui_absent",
         "Sources/JanusPolicy/PolicyModels.swift",
-        "if opKind == 6 || opKind == 7 || opKind == 10 || opKind == 11 {\n            return PolicyEvalResult(allowed: true, errorCode: JanusErrorCode.okCode, controlLane: false)\n        }",
-        "if opKind == 6 || opKind == 7 || opKind == 10 || opKind == 11 {\n            return PolicyEvalResult(allowed: false, errorCode: JanusErrorCode.guiAbsent.numericCode, controlLane: false)\n        }",
+        "if opKind == 6 || opKind == 7 || opKind == 10 || opKind == 11\n            || opKind == 14 || opKind == 15 || opKind == 16 || opKind == 17 {\n            return PolicyEvalResult(allowed: true, errorCode: JanusErrorCode.okCode, controlLane: false)\n        }",
+        "if opKind == 6 || opKind == 7 || opKind == 10 || opKind == 11\n            || opKind == 14 || opKind == 15 || opKind == 16 || opKind == 17 {\n            return PolicyEvalResult(allowed: false, errorCode: JanusErrorCode.guiAbsent.numericCode, controlLane: false)\n        }",
+    ),
+    MutantSpec(
+        "policy_tcc_inspect_allowed_without_fda",
+        "Sources/JanusPolicy/PolicyModels.swift",
+        "if tccState == TCCState.required.rawValue {\n                return PolicyEvalResult(allowed: false, errorCode: JanusErrorCode.permissionRequired.numericCode, controlLane: false)\n            }",
+        "if tccState == TCCState.required.rawValue {\n                return PolicyEvalResult(allowed: true, errorCode: JanusErrorCode.okCode, controlLane: false)\n            }",
     ),
     MutantSpec(
         "policy_capture_expiring_bypass",
@@ -128,6 +134,24 @@ MUTANTS: tuple[MutantSpec, ...] = (
         "Sources/JanusPolicy/AuditLog.swift",
         "                || v == 0x2D\n        }\n        return ok ? raw : \"REDACTED\"",
         "                || v == 0x2D\n        }\n        return raw",
+    ),
+    MutantSpec(
+        "step_up_unenrolled_bypass",
+        "Sources/JanusPolicy/PolicyModels.swift",
+        "if totpEnrolled != 1 {\n            return StepUpResult(allowed: false, errorCode: JanusErrorCode.permissionRequired.numericCode)\n        }",
+        "if totpEnrolled != 1 {\n            return StepUpResult(allowed: true, errorCode: JanusErrorCode.okCode)\n        }",
+    ),
+    MutantSpec(
+        "step_up_lockout_bypass",
+        "Sources/JanusPolicy/PolicyModels.swift",
+        "if lockedOut != 0 {\n            return StepUpResult(allowed: false, errorCode: JanusErrorCode.targetDegraded.numericCode)\n        }",
+        "if lockedOut != 0 {\n            return StepUpResult(allowed: true, errorCode: JanusErrorCode.okCode)\n        }",
+    ),
+    MutantSpec(
+        "step_up_missing_factor_bypass",
+        "Sources/JanusPolicy/PolicyModels.swift",
+        "return StepUpResult(allowed: false, errorCode: JanusErrorCode.policyDenied.numericCode)",
+        "return StepUpResult(allowed: true, errorCode: JanusErrorCode.okCode)",
     ),
 )
 

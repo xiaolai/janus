@@ -5,6 +5,7 @@ import JanusCapabilityAX
 import JanusCapabilityCapture
 import JanusCapabilityIdentity
 import JanusCapabilityInput
+import JanusCapabilityTCC
 import JanusCapabilityWorkspace
 import JanusHostCore
 import JanusPolicy
@@ -187,6 +188,9 @@ enum RuntimeFactory {
             InputCapabilityProvider(
                 environmentGate: InputEnvironmentGate(flagEnabled: options.enableSyntheticInput)
             ),
+            TCCInspectCapabilityProvider(),
+            TCCOrphansCapabilityProvider(),
+            TCCResetCapabilityProvider(),
         ]
         let registry = CapabilityRegistry(providers: providers)
 
@@ -197,7 +201,8 @@ enum RuntimeFactory {
             auditLog: auditLog,
             authenticator: authenticator,
             registry: registry,
-            sessionProvider: SystemSessionProbe()
+            sessionProvider: SystemSessionProbe(),
+            totpStore: KeychainTOTPStore()
         )
     }
 

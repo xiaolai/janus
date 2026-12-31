@@ -17,6 +17,7 @@ let package = Package(
         .library(name: "JanusCapabilityAppleEvents", targets: ["JanusCapabilityAppleEvents"]),
         .library(name: "JanusCapabilityWorkspace", targets: ["JanusCapabilityWorkspace"]),
         .library(name: "JanusCapabilityInput", targets: ["JanusCapabilityInput"]),
+        .library(name: "JanusCapabilityTCC", targets: ["JanusCapabilityTCC"]),
         .library(name: "JanusLauncherCore", targets: ["JanusLauncherCore"]),
         .executable(name: "JanusHostApp", targets: ["JanusHostApp"]),
         .executable(name: "janus", targets: ["JanusCLI"]),
@@ -71,6 +72,14 @@ let package = Package(
             dependencies: ["JanusHostCore", "JanusProtocol", "JanusPolicy"]
         ),
         .target(
+            name: "JanusCapabilityTCC",
+            dependencies: ["JanusHostCore", "JanusProtocol", "JanusPolicy"],
+            linkerSettings: [
+                .linkedLibrary("sqlite3"),
+                .linkedFramework("Security"),
+            ]
+        ),
+        .target(
             name: "JanusLauncherCore",
             dependencies: ["JanusProtocol", "JanusPolicy"]
         ),
@@ -94,6 +103,7 @@ let package = Package(
                 "JanusCapabilityAppleEvents",
                 "JanusCapabilityWorkspace",
                 "JanusCapabilityInput",
+                "JanusCapabilityTCC",
                 "Sparkle",
             ],
             linkerSettings: [
@@ -156,6 +166,13 @@ let package = Package(
         .testTarget(
             name: "JanusInputTests",
             dependencies: ["JanusCapabilityInput", "JanusHostCore", "JanusProtocol", "JanusPolicy"]
+        ),
+        .testTarget(
+            name: "JanusTCCTests",
+            dependencies: ["JanusCapabilityTCC", "JanusHostCore", "JanusProtocol", "JanusPolicy"],
+            linkerSettings: [
+                .linkedLibrary("sqlite3"),
+            ]
         ),
     ]
 )

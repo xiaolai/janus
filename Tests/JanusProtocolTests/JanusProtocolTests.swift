@@ -146,7 +146,7 @@ final class JanusProtocolTests: XCTestCase {
         )
         XCTAssertEqual(treeDecoded, treeResp)
 
-        // Expanded v0.3.0 operation kinds map to canonical 0..11, unknown stays 12.
+        // Expanded v0.4.0 operation kinds map to canonical 0..17, unknown maps to 18.
         XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.health), 0)
         XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.capabilitiesList), 1)
         XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.testWindowTitle), 2)
@@ -159,12 +159,20 @@ final class JanusProtocolTests: XCTestCase {
         XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.windowsList), 9)
         XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.workspaceList), 10)
         XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.workspaceStat), 11)
-        XCTAssertEqual(JanusOperation.opKind(for: "nonexistent.op"), 12)
+        XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.tccInspect), 12)
+        XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.tccOrphans), 13)
+        XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.tccReset), 14)
+        XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.elevationGrant), 15)
+        XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.elevationStatus), 16)
+        XCTAssertEqual(JanusOperation.opKind(for: JanusOperation.elevationRevoke), 17)
+        XCTAssertEqual(JanusOperation.opKind(for: "nonexistent.op"), 18)
 
-        // Backwards-compatible HealthReport decode when targetIds is absent.
+        // Backwards-compatible HealthReport decode when targetIds, totpEnrolled, activeElevationLeases are absent.
         let legacyHealthJSON = Data(#"{"status":"ok","hostVersion":"0.2.1","policyVersion":"v1","uptimeMs":5,"openBreakers":[]}"#.utf8)
         let decodedLegacy = try JSONDecoder().decode(HealthReport.self, from: legacyHealthJSON)
         XCTAssertEqual(decodedLegacy.targetIds, [])
+        XCTAssertFalse(decodedLegacy.totpEnrolled)
+        XCTAssertEqual(decodedLegacy.activeElevationLeases, 0)
 
         // AXTreeNode stable ref roundtrip.
         let refNode = AXTreeNode(
@@ -180,6 +188,13 @@ final class JanusProtocolTests: XCTestCase {
         let refDecoded = try FrameCodec.decodeJSON(JanusResponse.self, from: try FrameCodec.decodeFrame(from: try FrameCodec.encodeJSON(refResp)).payload)
         XCTAssertEqual(refDecoded, refResp)
 
+        let sampleLease = ElevationLeaseSummary(
+            leaseId: "lease-abc123",
+            scope: JanusOperation.tccReset,
+            issuedAt: "2026-12-31T00:00:00.000Z",
+            expiresAt: "2026-12-31T00:05:00.000Z",
+            remainingSeconds: 300
+        )
         let payloads: [JanusPayload] = [
             .appleEventsQuery(AppleEventsQueryResult(targetId: "t1", queryId: "running_state", value: "true", cached: false)),
             .workspaceRead(WorkspaceReadResult(targetId: "t1", relativePath: "a.txt", bytes: 2, sha256: String(repeating: "a", count: 64), contentBase64: "aGk=")),
@@ -188,7 +203,20 @@ final class JanusProtocolTests: XCTestCase {
             .workspaceStat(WorkspaceStatResult(targetId: "t1", relativePath: "a.txt", size: 2, sha256: String(repeating: "b", count: 64), isRegularFile: true, mtime: 1234.5)),
             .windowsList(WindowsListResult(targetId: "t1", pid: 42, launchGeneration: "42-1", windows: [WindowListEntry(windowId: 99, title: "Main", bounds: AXBounds(x: 0, y: 0, width: 800, height: 600), isOnScreen: true)])),
             .inputSend(InputSendResult(targetId: "t1", action: "click", eventsSent: 2)),
-            .health(HealthReport(status: "ok", hostVersion: "0.2.1", policyVersion: "v3", uptimeMs: 10, openBreakers: [], targetIds: ["alpha", "beta"])),
+            .health(HealthReport(status: "ok", hostVersion: "0.4.0", policyVersion: "v3", uptimeMs: 10, openBreakers: [], targetIds: ["alpha", "beta"], totpEnrolled: true, activeElevationLeases: 1)),
+            .tccInspect(TCCInspectResult(
+                fdaGranted: true,
+                databasesRead: ["user", "system"],
+                skippedDatabases: [],
+                totalEntries: 1,
+                entries: [TCCEntry(scope: "user", service: "kTCCServiceAccessibility", client: "com.example.Old", clientType: 0, authValue: 2, authReason: 2, lastModified: 1700000000, classification: "orphan", reason: "bundle_missing", resolvedPath: nil, requirement: nil, resetSupported: true, settingsPaneURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")],
+                counts: ["orphan": 1, "active": 0],
+                readOnly: true
+            )),
+            .tccReset(TCCResetResult(service: "kTCCServiceAccessibility", bundleId: "com.example.Old", reset: true, method: "tccutil", exitCode: 0, settingsPaneURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility", usedLeaseId: "lease-abc123")),
+            .elevationGrant(ElevationGrantResult(granted: true, lease: sampleLease)),
+            .elevationStatus(ElevationStatusResult(totpEnrolled: true, lockedOut: false, lockoutRemainingSeconds: 0, activeLeases: [sampleLease])),
+            .elevationRevoke(ElevationRevokeResult(revokedCount: 1, leaseId: "lease-abc123", activeLeaseCount: 0)),
         ]
         for payload in payloads {
             let r = JanusResponse.success(requestId: "r-c", operation: JanusOperation.health, policyVersion: "v2", durationMs: 1, payload: payload)
