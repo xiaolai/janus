@@ -261,7 +261,7 @@ final class WorkspaceCapabilityTests: XCTestCase {
             }
         }
 
-        for upperRoot in ["/SYSTEM/Library", "/LIBRARY/Preferences", "/ETC/hosts", "/VAR", "/PRIVATE/VAR", "/tmp/.SSH", "/tmp/library/keychains"] {
+        for upperRoot in ["/private", "/var/db", "/private/var/root", "//System/Library", "/SYSTEM/Library", "/LIBRARY/Preferences", "/ETC/hosts", "/VAR", "/PRIVATE/VAR", "/tmp/.SSH", "/tmp/library/keychains"] {
             XCTAssertFalse(AllowlistLoader.isAllowedWorkspaceRoot(upperRoot), "Expected denied root: \(upperRoot)")
             let cfg = AllowlistConfig(
                 policyVersion: "v2",

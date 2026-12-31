@@ -43,6 +43,26 @@ final class JanusLauncherTests: XCTestCase {
             LauncherAllowlistEntry(id: "bad-env", executablePath: "/usr/bin/true", expectedSHA256: trueSHA, allowedEnvKeys: ["1BAD"]),
         ])
         XCTAssertThrowsError(try LauncherAllowlistLoader.validate(badEnv))
+
+        let dyldEnv = LauncherAllowlist(entries: [
+            LauncherAllowlistEntry(id: "dyld-env", executablePath: "/usr/bin/true", expectedSHA256: trueSHA, allowedEnvKeys: ["DYLD_INSERT_LIBRARIES"]),
+        ])
+        XCTAssertThrowsError(try LauncherAllowlistLoader.validate(dyldEnv))
+
+        let dyldLowerEnv = LauncherAllowlist(entries: [
+            LauncherAllowlistEntry(id: "dyld-lower", executablePath: "/usr/bin/true", expectedSHA256: trueSHA, allowedEnvKeys: ["dyld_library_path"]),
+        ])
+        XCTAssertThrowsError(try LauncherAllowlistLoader.validate(dyldLowerEnv))
+
+        let doubleSlashExec = LauncherAllowlist(entries: [
+            LauncherAllowlistEntry(id: "double-slash", executablePath: "//usr/bin/true", expectedSHA256: trueSHA),
+        ])
+        XCTAssertThrowsError(try LauncherAllowlistLoader.validate(doubleSlashExec))
+
+        let dotExec = LauncherAllowlist(entries: [
+            LauncherAllowlistEntry(id: "dot-seg", executablePath: "/usr/./bin/true", expectedSHA256: trueSHA),
+        ])
+        XCTAssertThrowsError(try LauncherAllowlistLoader.validate(dotExec))
     }
 
     func testSHAMismatchAndLaunchdModeParentCheck() throws {

@@ -140,7 +140,7 @@ public enum LauncherAllowlistLoader {
             throw LauncherAllowlistLoadError.symlinkForbidden
         }
 
-        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else {
             if errno == ELOOP {
                 throw LauncherAllowlistLoadError.symlinkForbidden
@@ -212,9 +212,13 @@ public enum LauncherAllowlistLoader {
 
             guard !entry.executablePath.isEmpty,
                   entry.executablePath.hasPrefix("/"),
+                  !entry.executablePath.contains("//"),
                   !entry.executablePath.utf8.contains(0),
-                  entry.executablePath.rangeOfCharacter(from: .controlCharacters) == nil,
-                  !entry.executablePath.split(separator: "/", omittingEmptySubsequences: false).contains("..") else {
+                  entry.executablePath.rangeOfCharacter(from: .controlCharacters) == nil else {
+                throw LauncherAllowlistLoadError.invalidField("entry.executablePath")
+            }
+            let pathSegments = entry.executablePath.split(separator: "/", omittingEmptySubsequences: false)
+            guard !pathSegments.contains(".."), !pathSegments.contains(".") else {
                 throw LauncherAllowlistLoadError.invalidField("entry.executablePath")
             }
             guard AllowlistLoader.isLowerHexSHA256(entry.expectedSHA256) else {
@@ -240,6 +244,7 @@ public enum LauncherAllowlistLoader {
 
     private static func isValidEnvKey(_ key: String) -> Bool {
         guard !key.isEmpty, key.utf8.count <= 64 else { return false }
+        if key.uppercased().hasPrefix("DYLD_") { return false }
         for (idx, scalar) in key.unicodeScalars.enumerated() {
             let v = scalar.value
             let isLetter = (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A)
@@ -272,7 +277,7 @@ public final class LauncherEngine: @unchecked Sendable {
         guard (lst.st_mode & S_IFMT) != S_IFLNK else {
             throw LauncherAllowlistLoadError.symlinkForbidden
         }
-        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else {
             if errno == ELOOP {
                 throw LauncherAllowlistLoadError.symlinkForbidden
@@ -391,8 +396,8 @@ public final class LauncherEngine: @unchecked Sendable {
             )
         }
 
-        // Open executable ONCE with O_NOFOLLOW, verify ownership/mode on the fd, and hash directly from that fd.
-        let binFD = open(entry.executablePath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        // Open executable ONCE with O_NOFOLLOW | O_NONBLOCK, verify ownership/mode on the fd, and hash directly from that fd.
+        let binFD = open(entry.executablePath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard binFD >= 0 else {
             return .failure(
                 entryId: entry.id,
@@ -517,10 +522,24 @@ public final class LauncherEngine: @unchecked Sendable {
             )
         }
 
+        var spawnAttr: posix_spawnattr_t? = nil
+        guard posix_spawnattr_init(&spawnAttr) == 0 else {
+            return .failure(
+                entryId: entry.id,
+                durationMs: elapsedMs(since: startNs),
+                binarySHA256: actualSHA,
+                code: .spawnFailed,
+                detailCode: "spawn_attr_init_failed"
+            )
+        }
+        defer { posix_spawnattr_destroy(&spawnAttr) }
+        _ = posix_spawnattr_setflags(&spawnAttr, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP))
+        _ = posix_spawnattr_setpgroup(&spawnAttr, 0)
+
         var pid: pid_t = 0
         let spawnRC = cArgv.withUnsafeMutableBufferPointer { argvBuf in
             cEnvp.withUnsafeMutableBufferPointer { envpBuf in
-                posix_spawn(&pid, entry.executablePath, &fileActions, nil, argvBuf.baseAddress, envpBuf.baseAddress)
+                posix_spawn(&pid, entry.executablePath, &fileActions, &spawnAttr, argvBuf.baseAddress, envpBuf.baseAddress)
             }
         }
         guard spawnRC == 0, pid > 0 else {
@@ -556,7 +575,9 @@ public final class LauncherEngine: @unchecked Sendable {
         }
 
         if timedOut && !exited {
-            _ = kill(pid, SIGTERM)
+            if kill(-pid, SIGTERM) != 0 {
+                _ = kill(pid, SIGTERM)
+            }
             let graceDeadlineNs = DispatchTime.now().uptimeNanoseconds + UInt64(boundedGraceMs) * 1_000_000
             while DispatchTime.now().uptimeNanoseconds < graceDeadlineNs {
                 let w = waitpid(pid, &status, WNOHANG)
@@ -570,7 +591,9 @@ public final class LauncherEngine: @unchecked Sendable {
                 usleep(5_000)
             }
             if !exited {
-                _ = kill(pid, SIGKILL)
+                if kill(-pid, SIGKILL) != 0 {
+                    _ = kill(pid, SIGKILL)
+                }
                 while true {
                     let w = waitpid(pid, &status, 0)
                     if w == pid || (w < 0 && errno != EINTR) {

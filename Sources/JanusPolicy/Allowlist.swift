@@ -250,6 +250,7 @@ public enum AllowlistLoader {
 
     private static let deniedWorkspaceExactRoots: Set<String> = [
         "/",
+        "/private",
         "/system",
         "/library",
         "/usr",
@@ -293,6 +294,9 @@ public enum AllowlistLoader {
             return false
         }
         var normalized = rawPath
+        while normalized.contains("//") {
+            normalized = normalized.replacingOccurrences(of: "//", with: "/")
+        }
         while normalized.count > 1 && normalized.hasSuffix("/") {
             normalized.removeLast()
         }
@@ -304,6 +308,10 @@ public enum AllowlistLoader {
             if lowered.hasPrefix(prefix) {
                 return false
             }
+        }
+        if (lowered.hasPrefix("/var/") && !lowered.hasPrefix("/var/folders/"))
+            || (lowered.hasPrefix("/private/var/") && !lowered.hasPrefix("/private/var/folders/")) {
+            return false
         }
         let segments = lowered.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         if segments.contains("..") || segments.contains(".") {
