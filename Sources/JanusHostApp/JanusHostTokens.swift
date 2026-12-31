@@ -5,10 +5,10 @@ import Foundation
 /// Keeps all SwiftUI views free of magic numeric literals (`apple-ui-ux` Rule 10).
 enum JanusHostTokens {
     // MARK: - Window & Sheet Dimensions
-    static let windowDefaultWidth: CGFloat = 780
-    static let windowDefaultHeight: CGFloat = 560
-    static let windowMinWidth: CGFloat = 680
-    static let windowMinHeight: CGFloat = 480
+    static let windowDefaultWidth: CGFloat = 820
+    static let windowDefaultHeight: CGFloat = 680
+    static let windowMinWidth: CGFloat = 700
+    static let windowMinHeight: CGFloat = 560
 
     static let sidebarMinWidth: CGFloat = 180
     static let sidebarIdealWidth: CGFloat = 200
@@ -19,8 +19,8 @@ enum JanusHostTokens {
 
     static let sheetMinWidth: CGFloat = 480
     static let sheetIdealWidth: CGFloat = 540
-    static let sheetMinHeight: CGFloat = 520
-    static let sheetIdealHeight: CGFloat = 600
+    static let sheetMinHeight: CGFloat = 560
+    static let sheetIdealHeight: CGFloat = 640
 
     // MARK: - Spacing & Padding
     static let spacingXS: CGFloat = 4

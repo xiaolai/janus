@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
   <defs>
-    <linearGradient id="shieldLeftGrad" x1="369" y1="166" x2="369" y2="858" gradientUnits="userSpaceOnUse">
+    <linearGradient id="shieldLeftGrad" x1="348.98" y1="117.56" x2="348.98" y2="906.44" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#FFFFFF"/>
       <stop offset="100%" stop-color="#EDF2FA"/>
     </linearGradient>
-    <linearGradient id="shieldRightGrad" x1="655" y1="166" x2="655" y2="858" gradientUnits="userSpaceOnUse">
+    <linearGradient id="shieldRightGrad" x1="675.02" y1="117.56" x2="675.02" y2="906.44" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#E4EBF7"/>
       <stop offset="100%" stop-color="#C5D0E4"/>
     </linearGradient>
@@ -12,11 +12,11 @@
   <!-- Right facet (drawn with 0.5px overlap under left spine to prevent subpixel seam) -->
   <path
     fill="url(#shieldRightGrad)"
-    d="M 511.5 166 C 618 166, 722 196, 798 242 C 798 468, 718 712, 511.5 858 L 511.5 654 Q 542 654, 572 646 L 560.166 482 A 68 68 0 0 0 511.5 366 L 511.5 166 Z"
+    d="M 511.5 117.56 C 632.84 117.56, 751.4 151.76, 838.04 204.2 C 838.04 461.84, 746.84 740.0, 511.5 906.44 L 511.5 673.88 Q 546.2 673.88, 580.4 664.76 L 566.91 477.8 A 77.52 77.52 0 0 0 511.5 345.56 L 511.5 117.56 Z"
   />
   <!-- Left facet -->
   <path
     fill="url(#shieldLeftGrad)"
-    d="M 512 166 C 406 166, 302 196, 226 242 C 226 468, 306 712, 512 858 L 512 654 Q 482 654, 452 646 L 463.834 482 A 68 68 0 0 1 512 366 L 512 166 Z"
+    d="M 512 117.56 C 391.16 117.56, 272.6 151.76, 185.96 204.2 C 185.96 461.84, 277.16 740.0, 512 906.44 L 512 673.88 Q 477.8 673.88, 443.6 664.76 L 457.09 477.8 A 77.52 77.52 0 0 1 512 345.56 L 512 117.56 Z"
   />
 </svg>

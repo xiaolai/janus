@@ -196,10 +196,6 @@ struct HostWorkspaceView: View {
 
     private var policySummarySection: some View {
         Section("Policy Summary") {
-            LabeledContent("Policy Version") {
-                Text(uiModel.activePolicyVersion)
-                    .font(.callout.monospaced())
-            }
             LabeledContent("Configured Targets") {
                 Text("\(uiModel.activeTargets.count)")
                     .monospacedDigit()
@@ -270,13 +266,8 @@ struct HostWorkspaceView: View {
                     .foregroundStyle(.red)
             }
 
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: JanusHostTokens.spacingMD) {
-                    allowlistActionButtons
-                }
-                VStack(alignment: .leading, spacing: JanusHostTokens.spacingMD) {
-                    allowlistActionButtons
-                }
+            HStack(spacing: JanusHostTokens.spacingMD) {
+                allowlistActionButtons
             }
             .padding(.vertical, JanusHostTokens.spacingXS)
 
@@ -288,15 +279,11 @@ struct HostWorkspaceView: View {
 
     @ViewBuilder
     private var allowlistActionButtons: some View {
-        Button("Create Starter Allowlist (0600)") {
-            uiModel.createStarterAllowlist()
+        if !uiModel.allowlistStatus.exists {
+            Button("Create Starter Allowlist (0600)") {
+                uiModel.createStarterAllowlist()
+            }
         }
-        .disabled(uiModel.allowlistStatus.exists)
-
-        Button("Add Target…") {
-            presentAddTargetSheet()
-        }
-        .adaptiveGlassProminentButton(reduceTransparency: reduceTransparency)
 
         Button("Reload Policy") {
             uiModel.reloadPolicy()
@@ -486,6 +473,7 @@ private struct LiveRefreshTicker: View {
 // MARK: - Shared Sections & Components
 
 private struct PermissionsSectionContent: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let uiModel: HostUIModel
 
     private var automationBadgeText: String {
@@ -533,6 +521,7 @@ private struct PermissionsSectionContent: View {
         }
     }
 
+    @ViewBuilder
     private func permissionRow(
         title: String,
         subtitle: String,
@@ -540,22 +529,25 @@ private struct PermissionsSectionContent: View {
         badgeColor: Color,
         anchor: String
     ) -> some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(alignment: .center, spacing: JanusHostTokens.spacingLG) {
-                permissionLabel(title: title, subtitle: subtitle, badgeText: badgeText, badgeColor: badgeColor)
-                Spacer()
-                Button("Open System Settings…") {
-                    uiModel.openSystemSettings(anchor: anchor)
-                }
-            }
+        if dynamicTypeSize.isAccessibilitySize {
             VStack(alignment: .leading, spacing: JanusHostTokens.spacingMD) {
                 permissionLabel(title: title, subtitle: subtitle, badgeText: badgeText, badgeColor: badgeColor)
                 Button("Open System Settings…") {
                     uiModel.openSystemSettings(anchor: anchor)
                 }
             }
+            .padding(.vertical, JanusHostTokens.spacingXS)
+        } else {
+            HStack(alignment: .center, spacing: JanusHostTokens.spacingLG) {
+                permissionLabel(title: title, subtitle: subtitle, badgeText: badgeText, badgeColor: badgeColor)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button("Open System Settings…") {
+                    uiModel.openSystemSettings(anchor: anchor)
+                }
+                .fixedSize(horizontal: true, vertical: false)
+            }
+            .padding(.vertical, JanusHostTokens.spacingXS)
         }
-        .padding(.vertical, JanusHostTokens.spacingXS)
     }
 
     private func permissionLabel(
